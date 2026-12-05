@@ -106,6 +106,7 @@ _WRAPPERS: FrozenSet[str] = frozenset(
     {
         "sudo", "doas", "env", "command", "builtin", "time", "nohup", "exec",
         "nice", "ionice", "timeout", "stdbuf", "setsid", "xargs", "watch", "chronic",
+        "busybox", "parallel",
     }
 )
 _WRAPPER_VALUE_OPTS = {
@@ -142,53 +143,19 @@ _NETWORK_CODE = re.compile(
     r"io::socket|open-uri|open_uri|uri\.open|net/(?:http|https|ftp|smtp|imap|pop|telnet)|\bnet::|http::tiny|www::|mojo::useragent|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
     r"invoke-webrequest|invoke-restmethod|webclient)"
 )
+# Inline interpreter code that spawns a network tool, or opens a connection.
+_SPAWN_NET = re.compile(
+    r"(?i)(?:os\.(?:system|popen|execv[pe]?|spawn[a-z]*)|subprocess\.\w+|child_process\b)"
+    r".{0,240}?\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b"
+    r"|asyncio\.open_connection"
+)
 _DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")
 _COMMAND_SUBST = re.compile(r"\$\(|`|[<>]\(")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _MAX_DEPTH = 6
-
-
-def _split_segments(command: str) -> List[str]:
-    """Split *command* into simple-command strings on unquoted separators."""
-    command = command.replace("\\\n", " ")
-    segments: List[str] = []
-    buf: List[str] = []
-    quote = ""
-    i, n = 0, len(command)
-
-    def flush() -> None:
-        text = "".join(buf).strip()
-        if text:
-            segments.append(text)
-        buf.clear()
-
-    while i < n:
-        c = command[i]
-        if quote == "'":
-            buf.append(c)
-            if c == "'":
-                quote = ""
-        elif quote == '"':
-            buf.append(c)
-            if c == "\\" and i + 1 < n:
-                i += 1
-                buf.append(command[i])
-            elif c == '"':
-                quote = ""
-        elif c == "\\" and i + 1 < n:
-            buf.append(c)
-            i += 1
-            buf.append(command[i])
-        elif c in "'\"":
-            quote = c
-            buf.append(c)
-        elif c in ";&|\n()`":
-            flush()
-        else:
-            buf.append(c)
-        i += 1
-    flush()
-    return segments
+# Shared across one network_text_match call. Hitting either cap fails closed.
+_MAX_WRAPPER_STATES = 32
+_MAX_WRAPPER_WORK = 64
 
 
 def _tokens(segment: str) -> List[str]:
@@ -219,11 +186,99 @@ def _subcommand(program: str, args: List[str]) -> str:
     return ""
 
 
-_MAX_WRAPPER_STATES = 32
+def _split_pipelines(command: str) -> List[List[str]]:
+    """Split *command* into pipelines (stages joined only by ``|``)."""
+    command = command.replace("\\\n", " ")
+    pipelines: List[List[str]] = []
+    pipeline: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    i, n = 0, len(command)
+
+    def flush_stage() -> None:
+        text = "".join(buf).strip()
+        if text:
+            pipeline.append(text)
+        buf.clear()
+
+    def flush_pipeline() -> None:
+        flush_stage()
+        if pipeline:
+            pipelines.append(list(pipeline))
+            pipeline.clear()
+
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            buf.append(c)
+            if c == "'":
+                quote = ""
+        elif quote == '"':
+            buf.append(c)
+            if c == "\\" and i + 1 < n:
+                i += 1
+                buf.append(command[i])
+            elif c == '"':
+                quote = ""
+        elif c == "\\" and i + 1 < n:
+            buf.append(c)
+            i += 1
+            buf.append(command[i])
+        elif c in "'\"":
+            quote = c
+            buf.append(c)
+        elif c == "|" and (i + 1 >= n or command[i + 1] != "|"):
+            flush_stage()
+        elif c in ";&\n()`" or (c == "|" and i + 1 < n and command[i + 1] == "|"):
+            flush_pipeline()
+            if c == "|" and i + 1 < n and command[i + 1] == "|":
+                i += 1
+        else:
+            buf.append(c)
+        i += 1
+    flush_pipeline()
+    return pipelines
 
 
-def _wrapper_targets(wrapper: str, args: List[str]):
-    """Return ``(candidate commands, extra command strings)`` for a wrapper.
+def _value_letters(wrapper: str) -> FrozenSet[str]:
+    return frozenset(
+        opt[1]
+        for opt in _WRAPPER_VALUE_OPTS.get(wrapper, set())
+        if len(opt) == 2 and opt.startswith("-") and not opt.startswith("--")
+    )
+
+
+def _consume_short_cluster(
+    wrapper: str, tok: str, args: List[str], i: int
+) -> tuple[int, List[str]]:
+    """Advance past a short-option cluster such as ``-Eu`` or ``-iS``.
+
+    A letter that takes a value uses the rest of the cluster, or the next
+    token. ``env -S`` values are returned so the caller can rescan them.
+    """
+    extras: List[str] = []
+    letters = _value_letters(wrapper)
+    chars = tok[1:]
+    k = 0
+    while k < len(chars):
+        ch = chars[k]
+        if ch in letters:
+            rest = chars[k + 1 :]
+            if rest:
+                if wrapper == "env" and ch == "S":
+                    extras.append(rest)
+                return i + 1, extras
+            if i + 1 < len(args):
+                if wrapper == "env" and ch == "S":
+                    extras.append(args[i + 1])
+                return i + 2, extras
+            return i + 1, extras
+        k += 1
+    return i + 1, extras
+
+
+def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
+    """Return ``(candidates, extras, capped)`` for a wrapper.
 
     Each candidate is the wrapped command with the wrapper's own options and
     operands removed. A long option the table does not know (``sudo --user bob
@@ -231,17 +286,26 @@ def _wrapper_targets(wrapper: str, args: List[str]):
     it tries both readings and blocks if either one is a network command.
     ``env -S STRING`` / ``--split-string`` hands a whole command line to env,
     so that string is returned in the extras and scanned as a command.
+
+    Unique start indices are capped per call, and *budget* counts work across
+    the whole ``network_text_match``. Hitting either cap sets *capped* so the
+    caller fails closed instead of returning a partial miss.
     """
     value_opts = _WRAPPER_VALUE_OPTS.get(wrapper, set())
     candidates: List[List[str]] = []
     extras: List[str] = []
     work = [0]
     seen = set()
-    while work and len(seen) < _MAX_WRAPPER_STATES:
+    capped = False
+    while work:
+        if len(seen) >= _MAX_WRAPPER_STATES or budget[0] >= _MAX_WRAPPER_WORK:
+            capped = True
+            break
         i = work.pop()
         if i in seen:
             continue
         seen.add(i)
+        budget[0] += 1
         while i < len(args):
             tok = args[i]
             if wrapper == "env" and (tok == "-S" or tok == "--split-string"):
@@ -262,7 +326,8 @@ def _wrapper_targets(wrapper: str, args: List[str]):
                     work.append(i + 2)
                 i += 1
             elif tok.startswith("-") and tok != "--":
-                i += 1
+                i, more = _consume_short_cluster(wrapper, tok, args, i)
+                extras.extend(more)
             elif tok == "--":
                 i += 1
                 break
@@ -275,13 +340,101 @@ def _wrapper_targets(wrapper: str, args: List[str]):
             else:
                 break
         candidates.append(args[i:])
-    return candidates, extras
+    return candidates, extras, capped
 
 
-def _check_tokens(tokens: List[str], full: str, depth: int) -> Optional[str]:
+def _is_bare_shell(args: List[str]) -> bool:
+    """True when a shell reads its script from stdin (no ``-c``, no script file)."""
+    for tok in args:
+        if tok == "--":
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return False
+        if tok.startswith("-"):
+            continue
+        return False
+    return True
+
+
+def _echo_script_args(program: str, args: List[str]) -> List[str]:
+    if program == "echo":
+        while args and args[0].startswith("-") and args[0] != "-" and all(
+            ch in "neE" for ch in args[0][1:]
+        ):
+            args = args[1:]
+    elif program == "printf" and args and args[0] == "--":
+        args = args[1:]
+    return args
+
+
+def _check_pipe_to_shell(
+    pipeline: List[str], full: str, depth: int, budget: List[int]
+) -> Optional[str]:
+    """``echo curl x | sh``: treat echo/printf operands as a script for a bare shell."""
+    shell_at = None
+    for idx, segment in enumerate(pipeline):
+        toks = _tokens(segment)
+        i = 0
+        while i < len(toks) and (
+            toks[i] in _KEYWORDS
+            or _ASSIGNMENT.match(toks[i])
+            or re.match(r"^[0-9]*[<>]", toks[i])
+        ):
+            i += 1
+        toks = toks[i:]
+        if toks and _program_name(toks[0]) in _SHELLS and _is_bare_shell(toks[1:]):
+            shell_at = idx
+            break
+    if shell_at is None or shell_at == 0:
+        return None
+    for segment in pipeline[:shell_at]:
+        toks = _tokens(segment)
+        if not toks:
+            continue
+        prog = _program_name(toks[0])
+        if prog not in {"echo", "printf"}:
+            continue
+        pieces = _echo_script_args(prog, toks[1:])
+        if not pieces:
+            continue
+        hit = network_text_match(" ".join(pieces), depth + 1, budget)
+        if hit:
+            return hit
+        for piece in pieces:
+            hit = network_text_match(piece, depth + 1, budget)
+            if hit:
+                return hit
+    return None
+
+
+def _check_find_exec(
+    args: List[str], full: str, depth: int, budget: List[int]
+) -> Optional[str]:
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-exec", "-execdir", "-ok", "-okdir"):
+            cmd: List[str] = []
+            j = i + 1
+            while j < len(args) and args[j] not in (";", "\\;", "+"):
+                cmd.append(args[j])
+                j += 1
+            if cmd:
+                hit = _check_tokens(cmd, full, depth + 1, budget)
+                if hit:
+                    return hit
+            i = j + 1
+            continue
+        i += 1
+    return None
+
+
+def _check_tokens(
+    tokens: List[str], full: str, depth: int, budget: List[int]
+) -> Optional[str]:
     """Return the matched program/pattern name when *tokens* is a network command."""
     if depth > _MAX_DEPTH:
-        return None
+        return "wrapper-parse-limit"
     # Drop keywords, env assignments and redirections before the program.
     i = 0
     while i < len(tokens) and (
@@ -301,27 +454,32 @@ def _check_tokens(tokens: List[str], full: str, depth: int) -> Optional[str]:
         return program
 
     if program in _WRAPPERS:
-        candidates, extras = _wrapper_targets(program, args)
+        candidates, extras, capped = _wrapper_targets(program, args, budget)
         for extra in extras:
-            hit = network_text_match(extra, depth + 1)
+            hit = network_text_match(extra, depth + 1, budget)
             if hit:
                 return hit
         for cand in candidates:
-            hit = _check_tokens(cand, full, depth + 1)
+            hit = _check_tokens(cand, full, depth + 1, budget)
             if hit:
                 return hit
+        if capped:
+            return "wrapper-parse-limit"
         return None
 
     if program == "eval":
-        return network_text_match(" ".join(args), depth + 1)
+        return network_text_match(" ".join(args), depth + 1, budget)
 
     if program in _SHELLS:
         for idx, tok in enumerate(args):
             if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
                 if idx + 1 < len(args):
-                    return network_text_match(args[idx + 1], depth + 1)
+                    return network_text_match(args[idx + 1], depth + 1, budget)
                 break
         return None
+
+    if program == "find":
+        return _check_find_exec(args, full, depth, budget)
 
     base = re.sub(r"[0-9.]+$", "", program) if program.startswith("pip") else program
     if base in _NETWORK_SUBCOMMANDS:
@@ -344,18 +502,53 @@ _PERL_MODULE_FLAG = re.compile(r"^-[Mm](.+)$")
 _RUBY_REQUIRE_FLAG = re.compile(r"^-r(.+)$")
 
 
+def _code_looks_like_network(code: str) -> bool:
+    return bool(_NETWORK_CODE.search(code) or _SPAWN_NET.search(code))
+
+
+def _first_python_command(args: List[str]):
+    """Return ``('c', code)`` or ``('m', module, rest)`` for the first ``-c``/``-m``."""
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            return None
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if not tok.startswith("-") or tok == "-":
+            return None
+        chars = tok[1:]
+        k = 0
+        consume_next = False
+        while k < len(chars):
+            ch = chars[k]
+            if ch in "cm":
+                attached = chars[k + 1 :]
+                if ch == "c":
+                    if attached:
+                        rest = " ".join(args[i + 1 :])
+                        return ("c", attached + ((" " + rest) if rest else ""))
+                    return ("c", " ".join(args[i + 1 :]))
+                if attached:
+                    return ("m", attached, args[i + 1 :])
+                return ("m", args[i + 1] if i + 1 < n else "", args[i + 2 :])
+            if ch in "WX":
+                consume_next = not chars[k + 1 :]
+                break
+            k += 1
+        i += 2 if consume_next else 1
+    return None
+
+
 def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str]:
     is_python = program.startswith(("python", "pypy"))
-    # python runs the first of -c / -m and hands the rest to it, so a -m that
-    # comes after -c is only an argument of the inline code.
-    for idx, tok in enumerate(args):
-        if is_python and (tok == "-m" or (tok.startswith("-m") and len(tok) > 2 and tok[2] != "-")):
-            if tok == "-m":
-                if idx + 1 >= len(args):
-                    return None
-                module, rest = args[idx + 1].lower(), args[idx + 2 :]
-            else:
-                module, rest = tok[2:].lower(), args[idx + 1 :]
+    if is_python:
+        first = _first_python_command(args)
+        if first is not None and first[0] == "m":
+            _, module, rest = first
+            module = module.lower()
             if module.split(".")[0] == "pip":
                 if _subcommand("pip", rest) in _NETWORK_SUBCOMMANDS["pip"]:
                     return "pip install"
@@ -363,15 +556,22 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
             if any(module == m or module.startswith(m + ".") for m in _NETWORK_PY_MODULES):
                 return f"{program} -m {module}"
             return None
-        if tok in _INLINE_FLAGS:
-            break
+        if first is not None and first[0] == "c":
+            code = first[1]
+            return f"{program} -c" if _code_looks_like_network(code) else None
     if program == "deno" and args[:1] == ["eval"]:
         code = " ".join(args[1:])
-        return program if _NETWORK_CODE.search(code) else None
+        return program if _code_looks_like_network(code) else None
     if program == "perl":
-        for tok in args:
-            m = _PERL_MODULE_FLAG.match(tok)
-            if m and _NETWORK_CODE.search(m.group(1)):
+        for idx, tok in enumerate(args):
+            lib = ""
+            if tok in ("-M", "-m") and idx + 1 < len(args):
+                lib = args[idx + 1]
+            else:
+                m = _PERL_MODULE_FLAG.match(tok)
+                if m:
+                    lib = m.group(1)
+            if lib and _NETWORK_CODE.search(lib):
                 return f"perl {tok}"
     if program == "ruby":
         for idx, tok in enumerate(args):
@@ -387,22 +587,28 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
     for idx, tok in enumerate(args):
         if tok in _INLINE_FLAGS and idx + 1 < len(args):
             code = " ".join(args[idx + 1 :])
-            return f"{program} {tok}" if _NETWORK_CODE.search(code) else None
+            return f"{program} {tok}" if _code_looks_like_network(code) else None
     positional = [
         t for t in args
         if (not t.startswith("-") or t == "-") and not re.match(r"^[0-9]*[<>]", t)
     ]
     if not positional or positional == ["-"]:
         # Code arrives on stdin (pipe or heredoc): look at the whole command.
-        if _NETWORK_CODE.search(full):
+        if _code_looks_like_network(full):
             return f"{program} (stdin)"
     return None
 
 
-def network_text_match(command: str, depth: int = 0) -> Optional[str]:
+def network_text_match(
+    command: str, depth: int = 0, _budget: Optional[List[int]] = None
+) -> Optional[str]:
     """Return a label for the first network-looking simple command, else None."""
-    if depth > _MAX_DEPTH or not command or not isinstance(command, str):
+    if not command or not isinstance(command, str):
         return None
+    if depth > _MAX_DEPTH:
+        return "wrapper-parse-limit"
+    if _budget is None:
+        _budget = [0]
     if _DEV_NET.search(command):
         return "/dev/tcp"
     # Command substitution and process substitution run even inside "...".
@@ -410,12 +616,21 @@ def network_text_match(command: str, depth: int = 0) -> Optional[str]:
     # one extra pass is enough (and keeps the cost linear on hostile input).
     first = _COMMAND_SUBST.search(command)
     if first:
-        for segment in _split_segments(command[first.end() :]):
-            hit = _check_tokens(_tokens(segment), command, depth)
+        hit = _scan_pipelines(command[first.end() :], command, depth, _budget)
+        if hit:
+            return hit
+    return _scan_pipelines(command, command, depth, _budget)
+
+
+def _scan_pipelines(
+    text: str, full: str, depth: int, budget: List[int]
+) -> Optional[str]:
+    for pipeline in _split_pipelines(text):
+        for segment in pipeline:
+            hit = _check_tokens(_tokens(segment), full, depth, budget)
             if hit:
                 return hit
-    for segment in _split_segments(command):
-        hit = _check_tokens(_tokens(segment), command, depth)
+        hit = _check_pipe_to_shell(pipeline, full, depth, budget)
         if hit:
             return hit
     return None
@@ -445,12 +660,17 @@ def bypass_tool_reason(tool_name: str) -> Optional[str]:
 
 
 def is_network_tool(tool_name: str) -> bool:
-    if not tool_name:
+    if not tool_name or not isinstance(tool_name, str):
         return False
     if tool_name in NETWORK_TOOLS:
         return True
-    # MCP tools that look like web/browser/http.
     lower = tool_name.lower()
+    # Built-in and connector names: any browser_* tool, plus WebFetch / web_fetch.
+    if lower.startswith("browser_"):
+        return True
+    if lower in {"webfetch", "web_fetch"}:
+        return True
+    # MCP tools that look like web/browser/http.
     if lower.startswith("mcp__") and any(
         tok in lower for tok in ("web", "http", "browser", "fetch", "search")
     ):
@@ -466,7 +686,10 @@ def network_command_reason(command: str) -> Optional[str]:
     """
     if not command or not isinstance(command, str):
         return None
-    hit = network_text_match(command)
+    try:
+        hit = network_text_match(command)
+    except Exception:
+        hit = "guard-error"
     if hit:
         return (
             "ghost-run: blocked network-touching shell command while Ghost Mode "

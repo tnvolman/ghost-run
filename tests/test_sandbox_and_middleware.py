@@ -104,3 +104,12 @@ def test_slash_status(demo_project: Path, monkeypatch):
     out = slash_ghost("on")
     assert "ON" in out
     assert "ON" in slash_ghost("status")
+
+
+def test_browser_navigate_and_webfetch_are_blocked(demo_project: Path):
+    turn_on(demo_project)
+    for name in ("browser_navigate", "WebFetch"):
+        on_tool_request(tool_name=name, args={"url": "https://example.com"})
+        blocked = on_pre_tool_call(tool_name=name, args={"url": "https://example.com"})
+        assert blocked and blocked["action"] == "block", name
+        assert name in blocked["message"] or "network" in blocked["message"].lower()

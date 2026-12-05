@@ -322,3 +322,128 @@ EVASIONS = [
 @pytest.mark.parametrize("command", EVASIONS)
 def test_expansion_and_encoding_evasions_are_not_caught(command: str):
     assert network_command_reason(command) is None
+
+# --- Round 3 (ENG N5–N8, Governor bounds / wrappers / honesty) ---
+
+ROUND3_BLOCKED = [
+    # N5: dummy long options past the 32-state cap must fail closed
+    "sudo " + " ".join(f"--opt{i} v{i}" for i in range(41)) + " curl x",
+    "env " + " ".join(f"--opt{i} v{i}" for i in range(41)) + " curl x",
+    # N6: grouped short flags, including value-taking letters inside a cluster
+    "sudo -Eu bob curl x",
+    "sudo -nEu bob curl x",
+    "doas -su bob curl x",
+    "env -iS 'curl x'",
+    "env -iS'curl x'",
+    # N7: grouped Python short flags and code attached to -c / -m
+    "python3 -Ic 'import socket'",
+    "python3 -Ovc 'import socket'",
+    "python3 -Om http.server",
+    "python3 -Im http.server",
+    "python3 -cimport socket",
+    "python3 -Sc 'import socket'",
+    # N8: perl -M / ruby -r with a space after the flag
+    "perl -M IO::Socket::INET -e 1",
+    "perl -m IO::Socket -e 1",
+    "ruby -r socket -e 1",
+    # Governor: find -exec, busybox, parallel, echo piped to a shell,
+    # inline os.system/subprocess/child_process/asyncio.open_connection
+    "find . -exec curl {} ;",
+    "find . -execdir wget {} +",
+    "busybox curl x",
+    "parallel curl ::: x",
+    "echo curl x | sh",
+    "echo curl x | bash",
+    "echo -n curl x | sh -s",
+    "printf 'curl x\\n' | sh",
+    "python3 -c 'import os; os.system(\"curl x\")'",
+    "python3 -c 'import subprocess; subprocess.run([\"wget\", \"x\"])'",
+    "python3 -c 'import asyncio; asyncio.open_connection(\"h\", 80)'",
+    "node -e 'require(\"child_process\").exec(\"curl x\")'",
+]
+
+ROUND3_ALLOWED = [
+    "sudo -E make",
+    "sudo -nEu bob ls",
+    "doas -su bob ls",
+    "env -i ls",
+    "env -iS 'ls -la'",
+    "python3 -c 'print(1)'",
+    "python3 -Sc 'print(1)'",
+    "python3 -Ic 'print(1)'",
+    "python3 -m pytest",
+    "python3 -m pytest -c conf.ini",
+    "perl -MList::Util -e 1",
+    "ruby -rjson -e 'puts 1'",
+    "busybox ls",
+    "find . -name curl",
+    "find . -exec ls {} ;",
+    "parallel echo ::: a",
+    "echo ls | sh",
+    "echo curl",
+    "python3 -c 'import subprocess; subprocess.run([\"ls\"])'",
+]
+
+
+@pytest.mark.parametrize("command", ROUND3_BLOCKED)
+def test_round3_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND3_ALLOWED)
+def test_round3_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+def test_wrapper_parse_is_bounded_and_fails_closed():
+    import time
+
+    hostile = "sudo --a " * 200 + "curl x"
+    start = time.perf_counter()
+    reason = network_command_reason(hostile)
+    elapsed = time.perf_counter() - start
+    assert reason is not None, "padded nested wrappers must fail closed"
+    assert elapsed < 0.5, f"200 nested wrappers took {elapsed:.3f}s"
+
+    thousand = "sudo --a " * 500 + "curl x"
+    start = time.perf_counter()
+    reason = network_command_reason(thousand)
+    elapsed = time.perf_counter() - start
+    assert reason is not None
+    assert elapsed < 0.5, f"1000-token hostile input took {elapsed:.3f}s"
+
+    safe = " ".join(["echo", "ok"] * 500)
+    start = time.perf_counter()
+    reason = network_command_reason(safe)
+    elapsed = time.perf_counter() - start
+    assert reason is None, "a long safe command must not be a false positive"
+    assert elapsed < 0.5, f"1000-token safe input took {elapsed:.3f}s"
+
+
+def test_guard_error_fails_closed(monkeypatch):
+    import ghost_run.network as net
+
+    def boom(*_a, **_k):
+        raise RuntimeError("odd input")
+
+    monkeypatch.setattr(net, "network_text_match", boom)
+    reason = network_command_reason("ls")
+    assert reason is not None
+    assert "guard-error" in reason
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    ["web_search", "browser_navigate", "browser_exec", "WebFetch", "web_fetch"],
+)
+def test_network_tool_names_are_blocked(tool_name: str):
+    from ghost_run.network import is_network_tool
+
+    assert is_network_tool(tool_name) is True
+
+
+@pytest.mark.parametrize("tool_name", ["read_file", "terminal", "write_file", ""])
+def test_non_network_tool_names_pass(tool_name: str):
+    from ghost_run.network import is_network_tool
+
+    assert is_network_tool(tool_name) is False
