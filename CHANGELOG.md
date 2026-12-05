@@ -6,6 +6,9 @@
 - Network shell guard rewritten. It used to catch only `ls;curl x`. It now splits on `;`, `&&`, `||`, `|`, `&`, newlines, subshells, backticks and `$(...)`, sees through full paths, quoting, `sudo`/`env`/`timeout` wrappers, `bash -c` and `eval`, and checks git and package-manager subcommands and inline `python -c` / `node -e` code. It is still a best-effort denylist, not a sandbox.
 - Apply no longer writes through a real-side hard link. It writes a temp file and moves it into place, and refuses targets that are symlinks, hard-linked, or under a symlinked directory.
 - `apply` with no paths now lists the pending changes and needs `--all` (CLI and slash). A path that is not in the diff is skipped instead of copied anyway.
+- Review follow-ups: wrappers fail closed on unknown long options and `env -S` strings are rescanned; python `-m` counts only before `-c`; `perl -M` and ruby `-r`/open-uri/net-http/socket are caught; the README names the shell-expansion evasions the guard misses.
+- Apply walks the path with `O_NOFOLLOW` and `dir_fd` (Linux, macOS) so a parent swapped after the check cannot redirect the write. One path failing no longer aborts the batch: each path is reported as applied, refused, failed or skipped, with a summary line.
+- Self-tamper names match case-insensitively. UI and message strings say "ghost copy", not "sandbox".
 - Edits to `.ghost-run-test` and `.ghost-runignore` are rated HIGH, not LOW.
 
 - Multi-file `patch(mode="patch")` headers are remapped into the ghost copy. A path that leaves the project blocks the call.

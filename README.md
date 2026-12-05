@@ -63,6 +63,10 @@ Or copy this directory into `~/.hermes/plugins/ghost-run`.
 
 Apply writes each file to a temp file next to the target and moves it into place, so it never writes through a hard link. It refuses a target that is a symlink, is hard-linked (`st_nlink > 1`), or sits under a symlinked directory, and says so in the action list.
 
+On Linux and macOS Apply also walks the path one directory at a time with `O_NOFOLLOW` and descriptor-relative calls (`dir_fd`), so a parent directory swapped for a symlink *after* the check is refused instead of followed, and a destination swapped for a symlink is replaced, not followed. **Remaining gap:** on platforms without those calls (Windows) Apply falls back to the path-based check only, and a parent directory swapped between the check and the write could redirect the write there. That fallback is untested. Directory-kind changes (the diff does not produce any today) still use a path-based copy, and the new file does not keep ownership, ACLs or extended attributes.
+
+If one path fails (a permission error, a real directory where the ghost has a file, a full disk), Apply keeps going. The action list shows `failed <path> (reason)` for it and ends with a one-line count of applied, refused, failed and skipped paths.
+
 ## Exact Hermes APIs used
 
 Public `PluginContext` only — **no core overrides**:
@@ -167,13 +171,13 @@ Ghost copies are independent files. A hard link is the real file, so Ghost Mode 
 - Point `write_file`, `patch` (including every V4A patch header), `read_file` and `search_files` at the copy, and block those calls when a path leaves the project.
 - Force a terminal call's `workdir` into the copy, and rewrite literal absolute paths of the real folder inside the command text.
 - Block `execute_code`, `send_message`, `delegate_task` and `cronjob`, and a list of known network tools.
-- Keep the real folder unchanged until Apply, and refuse to write through symlinks and hard links when it does.
+- Keep Ghost Run's own file tools writing only to the copy until you Apply, and have Apply refuse to write through symlinks and hard links (see the Apply notes above for the one remaining gap). This is not a promise about the real folder as a whole: terminal commands and Verify can still change it (see below).
 
 **It does not:**
 
 - **Confine terminal commands.** They run on your machine as you. Only `workdir` and literal real-folder absolute paths are rewritten. `~`, `$HOME`, `../..`, other absolute paths, paths a script computes, and anything a program does internally can still read or change files outside the copy, including the real folder.
 - **Confine Verify.** It runs your configured test on the host with the copy as its working directory and no file or network restrictions.
-- **Isolate the network.** The shell guard reads the command text and matches it against a denylist of programs and subcommands (`curl`, `wget`, `nc`, `ssh`, `git clone|fetch|pull|push`, `pip|npm|... install`, inline `python -c` / `node -e` code that uses sockets or HTTP, and similar), including after `;`, `&&`, `||`, `|`, in subshells and `$(...)`, and behind full paths and wrappers such as `sudo` or `env`. It cannot see what a script, a variable (`c=curl; $c x`), an alias or a compiled program does. Treat it as a best-effort guard that catches the common cases, not as a firewall. The MCP-tool rule only matches names that start with `mcp__` and contain web, http, browser, fetch or search.
+- **Isolate the network.** The shell guard reads the command text and matches it against a denylist of programs and subcommands (`curl`, `wget`, `nc`, `ssh`, `git clone|fetch|pull|push`, `pip|npm|... install`, inline `python -c` / `node -e` / `ruby -e` / `perl -e` code and `perl -M` / `ruby -r` modules that use sockets or HTTP, and similar), including after `;`, `&&`, `||`, `|`, in subshells and `$(...)`, and behind full paths and wrappers such as `sudo`, `env` or `xargs` (an unknown long option on a wrapper makes it check both readings, and `env -S` strings are rescanned). It does not see through shell expansion or encoding: `${IFS}` in place of a space (`curl${IFS}x`), brace expansion (`{curl,x}`), ANSI-C quoting (`$'\x63url'`), globs (`/usr/bin/cu?l`), or decoded text piped to a shell (`base64 -d | sh`). It cannot see what a script, a variable (`c=curl; $c x`), an alias or a compiled program does. Treat it as a best-effort guard that catches the common cases, not as a firewall. The MCP-tool rule only matches names that start with `mcp__` and contain web, http, browser, fetch or search.
 - **Intercept tools it does not know about.** Any other tool, including MCP tools that write files, runs as normal.
 - **Defend against malicious code or a determined agent.** Do not use it as a security boundary.
 

@@ -154,3 +154,27 @@ def test_ghost_mode_itself_leaves_the_real_folder_unchanged(demo_project):
 
     Path(ghost_args["path"]).write_text("changed\n", encoding="utf-8")
     assert _tree_hash(demo_project) == before
+
+
+def test_readme_documents_the_apply_race_gap_and_failure_reporting():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Remaining gap" in readme
+    assert "O_NOFOLLOW" in readme
+    assert "failed <path>" in readme
+
+
+def test_readme_does_not_promise_the_real_folder_is_unchanged_as_a_whole():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Keep the real folder unchanged" not in readme
+
+
+def test_no_user_facing_sandbox_wording_in_ui_and_prompt():
+    for rel in ("ghost_run/ui_server.py", "ghost_run/risk.py"):
+        text = (ROOT / rel).read_text(encoding="utf-8").lower()
+        assert "sandbox" not in text, rel
+
+
+def test_readme_names_the_evasions_the_guard_misses():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for needle in ("${IFS}", "brace expansion", "$'\\x63url'", "globs", "base64", "variable", "script"):
+        assert needle in readme, f"README does not mention {needle!r}"
