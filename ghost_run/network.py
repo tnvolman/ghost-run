@@ -152,7 +152,9 @@ _SPAWN_CALL = re.compile(
 _SPAWN_TOOL = re.compile(
     r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b"
 )
-_ASYNCIO_CONNECT = re.compile(r"(?i)asyncio\.open_connection")
+_ASYNCIO_CONNECT = re.compile(
+    r"(?i)asyncio\.(?:open_connection|open_unix_connection|start_server)"
+)
 # perl -e: system/exec (with or without parens), qx//, backticks.
 # open-pipe is a separate pair of searches (no distance window).
 _PERL_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bexec\b|\bqx\b|`)")
@@ -457,6 +459,49 @@ def _shell_value_opt(tok: str) -> bool:
     return tok in _SHELL_VALUE_OPTS or tok.split("=", 1)[0] in _SHELL_VALUE_OPTS
 
 
+def _short_cluster_kind(tok: str):
+    """Classify a shell short-option cluster.
+
+    Returns ``("values", n)`` when every ``o``/``O`` is in a trailing suffix
+    of length *n* (``-euo`` → 1, ``-oO`` → 2). Returns ``"unknown"`` when a
+    value letter is followed by some other letter (``-oe``, ``-eou``,
+    ``-eopipefail``), so the caller fails closed. Returns ``"skip"`` for a
+    short cluster with no ``o``/``O``. Returns ``None`` when *tok* is not a
+    short cluster.
+    """
+    if not tok or tok[0] not in "-+" or tok in ("-", "+", "--") or tok.startswith("--"):
+        return None
+    chars = tok[1:]
+    if not chars:
+        return None
+    n = 0
+    seen_value = False
+    for ch in chars:
+        if ch in "oO":
+            seen_value = True
+            n += 1
+        elif seen_value:
+            return "unknown"
+    if n:
+        return ("values", n)
+    return "skip"
+
+
+def _take_values(args: list, start: int, count: int) -> tuple[int, bool]:
+    """Try to consume *count* following non-option tokens starting at *start*.
+
+    Returns ``(new_index, ok)``. *ok* is False when a value is missing or the
+    next token looks like an option (so the caller can fail closed).
+    """
+    j = start
+    taken = 0
+    n = len(args)
+    while taken < count and j < n and args[j] != "--" and not _is_option_token(args[j]):
+        j += 1
+        taken += 1
+    return (j, taken == count)
+
+
 def _is_option_token(tok: str) -> bool:
     return (tok.startswith("-") or tok.startswith("+")) and tok not in ("-", "+", "--")
 
@@ -501,10 +546,13 @@ def _check_shell(args: List[str], depth: int, budget: List[int]) -> Optional[str
     """Inspect a shell invocation for a ``-c`` command, failing closed when unsure.
 
     Known value-taking flags (``-o``, ``-O``, ``+o``, ``+O``, ``--rcfile``,
-    ``--init-file``) consume their value and the walk continues looking for
-    ``-c``. An unknown long option, or any layout we cannot confidently parse,
-    fails closed: every remaining token is scanned as a possible command.
-    A script-file invocation with no ``-c`` and no ambiguity still returns None.
+    ``--init-file``) and short clusters that contain ``o`` or ``O`` (``-euo``,
+    ``-oe``, ``-oO``) consume one following token per value letter, then the
+    walk continues looking for ``-c``. If the next token is itself an option
+    (``bash -O -c``, ``zsh -eopipefail -c``), or a cluster cannot be
+    classified, the walk fails closed and keeps scanning. An unknown long
+    option is the same. A script-file invocation with no ``-c`` and no
+    ambiguity still returns None.
     """
     i = 0
     n = len(args)
@@ -518,7 +566,27 @@ def _check_shell(args: List[str], depth: int, budget: List[int]) -> Optional[str
         if _is_c_flag(tok):
             return _scan_shell_texts(_candidates_after_c(args[i + 1 :]), depth, budget)
         if _shell_value_opt(tok):
-            i += 2
+            j, ok = _take_values(args, i + 1, 1)
+            if ok:
+                i = j
+                continue
+            # Missing value, or the next token is an option such as -c.
+            # Do not swallow -c as a shopt name; fail closed and keep walking.
+            ambiguous = True
+            i += 1
+            continue
+        kind = _short_cluster_kind(tok)
+        if kind == "unknown":
+            ambiguous = True
+            i += 1
+            continue
+        if isinstance(kind, tuple) and kind[0] == "values":
+            j, ok = _take_values(args, i + 1, kind[1])
+            if ok:
+                i = j
+                continue
+            ambiguous = True
+            i += 1
             continue
         if tok.startswith("--") and "=" not in tok:
             # Unknown long option may or may not take the next token. Fail closed.
@@ -606,16 +674,27 @@ _PERL_MODULE_FLAG = re.compile(r"^-[Mm](.+)$")
 _RUBY_REQUIRE_FLAG = re.compile(r"^-r(.+)$")
 
 
+_RUBY_PHP_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bexec\b|\bshell_exec\b|\bpassthru\b)")
+_LUA_SPAWN = re.compile(r"(?i)os\.execute")
+
+
 def _code_looks_like_network(code: str, program: str = "") -> bool:
     if _NETWORK_CODE.search(code) or _ASYNCIO_CONNECT.search(code):
         return True
     if _SPAWN_CALL.search(code) and _SPAWN_TOOL.search(code):
         return True
-    if program.startswith("perl") and _SPAWN_TOOL.search(code):
+    if not _SPAWN_TOOL.search(code):
+        return False
+    if program.startswith("perl"):
         if _PERL_SPAWN.search(code):
             return True
         if _PERL_OPEN.search(code) and _PERL_PIPE.search(code):
             return True
+        return False
+    if program.startswith(("ruby", "php")) and _RUBY_PHP_SPAWN.search(code):
+        return True
+    if program.startswith("lua") and _LUA_SPAWN.search(code):
+        return True
     return False
 
 
@@ -655,7 +734,27 @@ def _first_python_command(args: List[str]):
     return None
 
 
+def _bundled_inline_code(tok: str, rest: List[str]) -> Optional[str]:
+    """Return inline code after a clustered eval flag such as ``-le`` or ``-pe``.
+
+    The first ``e`` or ``E`` in a short cluster starts the code: the rest of
+    the cluster, if any, plus the remaining arguments. Exact flags such as
+    ``-e`` are handled separately.
+    """
+    if not tok.startswith("-") or tok.startswith("--") or tok in _INLINE_FLAGS or len(tok) < 3:
+        return None
+    chars = tok[1:]
+    for k, ch in enumerate(chars):
+        if ch in "eE":
+            attached = chars[k + 1 :]
+            pieces = ([attached] if attached else []) + rest
+            code = " ".join(pieces)
+            return code or None
+    return None
+
+
 def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str]:
+
     is_python = program.startswith(("python", "pypy"))
     if is_python:
         first = _first_python_command(args)
@@ -701,6 +800,9 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
         if tok in _INLINE_FLAGS and idx + 1 < len(args):
             code = " ".join(args[idx + 1 :])
             return f"{program} {tok}" if _code_looks_like_network(code, program) else None
+        bundled = _bundled_inline_code(tok, args[idx + 1 :])
+        if bundled is not None:
+            return f"{program} {tok}" if _code_looks_like_network(bundled, program) else None
     positional = [
         t for t in args
         if (not t.startswith("-") or t == "-") and not re.match(r"^[0-9]*[<>]", t)

@@ -233,6 +233,9 @@ KNOWN_BYPASSES = [
     "python3 script_that_fetches.py",
     "sh run_it.sh",
     "./fetch_things",
+    "bash <<< 'curl x'",
+    "perl -e 'system(\"c\".\"url x\")'",
+    "python3 -c \"import os;os.system('c'+'url x')\"",
 ]
 
 
@@ -420,6 +423,33 @@ def test_wrapper_parse_is_bounded_and_fails_closed():
     assert elapsed < 0.5, f"1000-token safe input took {elapsed:.3f}s"
 
 
+def test_wrapper_caps_fail_closed_without_a_network_payload():
+    """The work and state caps must themselves block. A trailing curl must not be why.
+
+    Governor's mutation: the older stall test ended in ``curl x``, so it still
+    passed after the caps were reverted. This shape ends in ``ls``. The call
+    is joined with a 0.5 s deadline so a cap regression fails the test
+    instead of hanging the suite.
+    """
+    import threading
+    import time
+
+    hostile = "sudo --a " * 200 + "ls"
+    result = []
+
+    def run():
+        result.append(network_command_reason(hostile))
+
+    start = time.perf_counter()
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(0.5)
+    elapsed = time.perf_counter() - start
+    assert not thread.is_alive(), f"capped wrapper parse stalled ({elapsed:.3f}s)"
+    assert result and result[0] is not None, "capped wrapper parse must fail closed even when the payload is ls"
+    assert "wrapper-parse-limit" in result[0]
+
+
 def test_guard_error_fails_closed(monkeypatch):
     import ghost_run.network as net
 
@@ -580,3 +610,98 @@ def test_hundred_thousand_character_input_finishes_quickly():
     elapsed = time.perf_counter() - start
     assert reason is not None
     assert elapsed < 0.5, f"100k-character input took {elapsed:.3f}s"
+
+# --- Round 6 (ENG N14 / Governor B1': clustered o/O before -c) ---
+
+_SHELL_PREFIXES = [
+    "bash",
+    "sh",
+    "dash",
+    "zsh",
+    "busybox sh",
+    "env bash",
+    "sudo bash",
+]
+
+_N14_FLAG_FORMS = [
+    "-euo pipefail -c 'curl x'",
+    "-eo pipefail -c 'curl x'",
+    "-xeuo pipefail -c 'curl x'",
+    "-Eeuo pipefail -c 'curl x'",
+    "-uo pipefail -c 'curl x'",
+    "-oe pipefail -c 'curl x'",
+    "-ou pipefail -c 'curl x'",
+    "-eO extglob -c 'curl x'",
+    "-euO extglob -c 'curl x'",
+    "-oO a b -c 'curl x'",
+    "-euo pipefail -x -c 'curl x'",
+    "-euo pipefail -o errexit -c 'curl x'",
+    "-O extglob -euo pipefail -c 'curl x'",
+]
+
+ROUND6_BLOCKED = [
+    f"{prefix} {flags}"
+    for prefix in _SHELL_PREFIXES
+    for flags in _N14_FLAG_FORMS
+] + [
+    # Fail-closed when the token after o/O is itself an option. bash -O -c
+    # exits 2 (not a bypass); zsh -O is --continueonerror and does run curl.
+    # We block both, and the zsh attached-value form -eopipefail -c.
+    "bash -O -c 'curl x'",
+    "zsh -O -c 'curl x'",
+    "zsh -eopipefail -c 'curl x'",
+    "bash +euo pipefail -c 'curl x'",
+    # Interpreter checks that match an existing pattern (bundled -e, spawn, asyncio)
+    "perl -le 'system(\"curl x\")'",
+    "perl -ne 'system(\"curl x\")'",
+    "ruby -e 'system(\"curl x\")'",
+    "ruby -e 'exec(\"curl x\")'",
+    "php -r 'system(\"curl x\");'",
+    "php -r 'exec(\"curl x\");'",
+    "lua -e 'os.execute(\"curl x\")'",
+    "node -pe \"require('child_process').execSync('curl x')\"",
+    "node -pe \"fetch('http://x')\"",
+    "python3 -c 'import asyncio;asyncio.open_unix_connection(1)'",
+    "python3 -c 'import asyncio;asyncio.start_server(1)'",
+]
+
+ROUND6_ALLOWED = [
+    "bash script.sh",
+    "bash script.sh curl",
+    "bash -lc 'npm test'",
+    "sh -c 'make'",
+    "bash -e -c 'pytest'",
+    "bash -euo pipefail script.sh",
+    "bash -o pipefail script.sh",
+    "bash --norc script.sh",
+    "bash -s -- curl",
+    "bash -euo pipefail -c 'make test'",
+    "bash --rcfile ~/.bashrc -c 'ls'",
+    "bash -lc 'ls'",
+    "bash -c 'npm test'",
+    "bash -c 'echo hi'",
+    "perl -e 'print \"use ssh keys\"'",
+    "perl -e 'system(\"ls\")'",
+    "perl -pe 's/ncat/x/g'",
+    "git status",
+]
+
+
+@pytest.mark.parametrize("command", ROUND6_BLOCKED)
+def test_round6_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND6_ALLOWED)
+def test_round6_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# Every command the a64de14/round-5 suite already required to be blocked
+# must still be blocked after the N14 walk.
+_A64DE14_STILL_BLOCKED = ROUND5_BLOCKED
+
+
+@pytest.mark.parametrize("command", _A64DE14_STILL_BLOCKED)
+def test_a64de14_block_cases_still_block(command: str):
+    assert network_command_reason(command) is not None, f"regression, no longer blocked: {command!r}"
