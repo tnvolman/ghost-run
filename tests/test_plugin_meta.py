@@ -206,18 +206,29 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "bash < file",
         "-f FILE",
         "importlib.import_module",
-        "Every path is linear",
-        "2.8 seconds",
+        "131,072 characters",
+        "0.3 seconds",
+        "cat <<< 'curl x' | sh",
+        "gdb --args",
+        "from sh import curl",
     ):
         assert needle in plugin, f"plugin.yaml known_issues does not mention {needle!r}"
 
 
-def test_readme_and_plugin_yaml_state_the_same_measured_worst_case():
-    """Round 9: the timing claim names the measured worst case, and the old figure is gone."""
+def test_readme_and_plugin_yaml_state_the_same_cap_and_measured_worst_case():
+    """Round 10: the timing claim is a length cap plus the worst case measured under it."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
     for text in (readme, plugin):
-        assert "2.8 seconds" in text
-        assert "about 2.5 seconds" not in text
-        assert "takes about 2.5" not in text
+        assert "131,072 characters" in text and "blocked with a message instead of analyzed" in text
+        assert "0.3 seconds" in text and "84 shapes" in text
+        assert "Every path is linear" not in text
+        assert "2.8 seconds" not in text
+        assert "the worst took 2.8" not in text
     assert "(echo curl x) | bash -s" in readme and "bash < file" in readme
+
+
+def test_documented_cap_matches_the_code():
+    from ghost_run import network
+
+    assert network._MAX_COMMAND_CHARS == 131072
