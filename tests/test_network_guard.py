@@ -2217,3 +2217,13 @@ def test_a_regex_in_the_guard_cannot_backtrack_on_whitespace_around_an_optional_
     for name, value in vars(network).items():
         if isinstance(value, re.Pattern):
             assert not ambiguous.search(value.pattern), (name, value.pattern)
+
+
+def test_round11_python_value_flags_do_not_hide_stdin_code():
+    assert network_command_reason("echo 'import socket' | python3 -W ignore") is not None
+    assert network_command_reason("echo 'import socket' | python3 -X dev -W error -") is not None
+    assert network_command_reason("echo 'import socket' | python3 -Wignore") is not None
+    assert network_command_reason("echo 'import socket' | python3 -W ignore script.py") is None
+    assert network_command_reason("echo 'print(1)' | python3 -W ignore") is None
+    # Another interpreter's ``-W`` is a plain flag, so the next word is its script.
+    assert network_command_reason("echo 'import socket' | perl -W ignore") is None

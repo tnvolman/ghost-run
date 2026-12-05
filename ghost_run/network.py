@@ -1671,10 +1671,15 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
             return f"{program} {tok}" if _code_looks_like_network(bundled, program) else None
     # Redirects are not script files, and ``/dev/stdin`` is stdin: the code still
     # arrives on the pipe (``python3 2>&1 /dev/stdin``, ``perl < /dev/stdin``).
-    positional = [
-        t for t in _strip_redirects(args)
-        if (not t.startswith("-") or t == "-") and t not in _STDIN_PATHS
-    ]
+    positional = []
+    skip_value = False
+    for tok in _strip_redirects(args):
+        if skip_value:
+            skip_value = False  # the value of ``python3 -W ignore`` is not a script
+        elif is_python and tok in ("-W", "-X"):
+            skip_value = True
+        elif (not tok.startswith("-") or tok == "-") and tok not in _STDIN_PATHS:
+            positional.append(tok)
     if not positional or positional == ["-"]:
         # Code arrives on stdin (pipe or heredoc): look at the whole command.
         if _stdin_code_looks_like_network(full, _program_family(program)):
