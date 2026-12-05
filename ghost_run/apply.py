@@ -217,7 +217,7 @@ def _atomic_replace_nofollow(real_root: Path, rel: str, src: Path) -> None:
             out.flush()
             os.fsync(out.fileno())
             sst = os.fstat(inp.fileno())
-            os.fchmod(out.fileno(), stat.S_IMODE(sst.st_mode))
+            os.fchmod(out.fileno(), stat.S_IMODE(sst.st_mode) & 0o777)
             with contextlib.suppress(OSError, NotImplementedError):
                 os.utime(out.fileno(), ns=(sst.st_atime_ns, sst.st_mtime_ns))
         os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)

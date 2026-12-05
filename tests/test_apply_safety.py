@@ -109,6 +109,33 @@ def test_apply_replaces_the_file_atomically_and_keeps_mode(tmp_path: Path):
     assert all("applied" in a for a in actions)
 
 
+@needs_posix_links
+def test_apply_strips_setuid_setgid_and_sticky_bits(tmp_path: Path):
+    root = _project(tmp_path)
+    script = root / "run.sh"
+    script.write_text("#!/bin/sh\necho a\n", encoding="utf-8")
+    script.chmod(0o755)
+    turn_on(root)
+    state = get_state()
+    ghost_script = state.ghost_root / "run.sh"
+    ghost_script.write_text("#!/bin/sh\necho b\n", encoding="utf-8")
+    os.chmod(ghost_script, 0o6755)
+    ghost_txt = state.ghost_root / "f.txt"
+    ghost_txt.write_text("from ghost\n", encoding="utf-8")
+    os.chmod(ghost_txt, 0o1755)
+
+    actions = apply_paths(state, ["run.sh", "f.txt"])
+
+    assert all("applied" in a for a in actions)
+    script_mode = stat.S_IMODE(os.stat(root / "run.sh").st_mode)
+    txt_mode = stat.S_IMODE(os.stat(root / "f.txt").st_mode)
+    assert script_mode == 0o755
+    assert txt_mode == 0o755
+    special = stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
+    assert os.stat(root / "run.sh").st_mode & special == 0
+    assert os.stat(root / "f.txt").st_mode & special == 0
+
+
 def test_failed_copy_leaves_no_temp_file_and_the_original(tmp_path: Path, monkeypatch):
     import ghost_run.apply as apply_mod
 
@@ -220,7 +247,7 @@ def test_parent_swapped_for_symlink_after_the_check_cannot_redirect_the_write(
 
 
 @needs_posix_links
-def test_destination_swapped_for_symlink_after_the_check_is_replaced_not_followed(
+def test_destination_swapped_for_symlink_after_the_check_is_refused(
     tmp_path: Path, monkeypatch
 ):
     import ghost_run.apply as apply_mod
@@ -241,9 +268,11 @@ def test_destination_swapped_for_symlink_after_the_check_is_replaced_not_followe
         return verdict
 
     monkeypatch.setattr(apply_mod, "_dest_problem", check_then_swap)
-    apply_paths(state, ["f.txt"])
+    actions = apply_paths(state, ["f.txt"])
 
     assert outside.read_text(encoding="utf-8") == "outside\n"
+    assert (root / "f.txt").is_symlink(), "refusal must leave the symlink in place"
+    assert any(a.startswith("refused f.txt") and "symlink" in a for a in actions)
 
 
 def test_apply_creates_missing_parent_directories(tmp_path: Path):
