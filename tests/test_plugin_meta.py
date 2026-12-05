@@ -178,3 +178,22 @@ def test_readme_names_the_evasions_the_guard_misses():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for needle in ("${IFS}", "brace expansion", "$'\\x63url'", "globs", "base64", "variable", "script"):
         assert needle in readme, f"README does not mention {needle!r}"
+
+
+def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
+    """D5: catalog known_issues must name the same network limits as README:180."""
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    for needle in (
+        "${IFS}",
+        "brace expansion",
+        "ANSI-C",
+        "globs",
+        "base64",
+        "docker run",
+        "cat file | sh",
+        "script",
+        "variable",
+        "alias",
+        "best-effort",
+    ):
+        assert needle in plugin, f"plugin.yaml known_issues does not mention {needle!r}"
