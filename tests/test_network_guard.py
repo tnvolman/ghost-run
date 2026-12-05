@@ -1109,3 +1109,401 @@ def test_one_segment_is_tokenized_once_across_the_checks(monkeypatch):
     monkeypatch.setattr(network.shlex, "split", counting)
     assert network_command_reason("echo 'a b' | bash -euo pipefail") is None
     assert [c for c in calls if "'" in c] == ["echo 'a b'"]
+
+
+ROUND9_BLOCKED = [
+    # N28: ``--`` does not hide su's -c, and runuser is a su-style wrapper
+    "su root -- -c 'curl x'",
+    "su -- root -c 'curl x'",
+    "su root -s /bin/sh -- -c 'curl x'",
+    "runuser root -c 'curl x'",
+    "runuser -l root -c 'curl x'",
+    "runuser -u root curl x",
+    "runuser -u root -- curl x",
+    "runuser --user root curl x",
+    "runuser --command='curl x' root",
+    # N29: a redirect after a bare shell is not a script path
+    "echo 'curl x' | bash 2>&1",
+    "echo 'curl x' | bash - 2>&1",
+    "echo 'curl x' | bash >/dev/null",
+    "echo 'curl x' | bash > /dev/null",
+    "echo 'curl x' | bash > out.txt 2>&1",
+    "echo 'curl x' | sh 2>/dev/null",
+    "echo 'curl x' | sudo bash 2>&1",
+    "echo 'curl x' | bash -s 2>&1",
+    # N29: stdin spelled as a path
+    "echo 'curl x' | sh /dev/stdin",
+    "echo 'curl x' | bash /dev/stdin",
+    "echo 'curl x' | bash /dev/fd/0",
+    "echo 'curl x' | bash /proc/self/fd/0",
+    "echo 'curl x' | bash -- /dev/stdin",
+    "echo 'curl x' | bash -e /dev/stdin",
+    # N29: awk reads its program from stdin
+    "echo 'BEGIN{system(\"curl x\")}' | awk -f -",
+    "echo 'BEGIN{system(\"curl x\")}' | awk -f /dev/stdin",
+    "echo 'BEGIN{system(\"curl x\")}' | awk --file=-",
+    "echo 'BEGIN{system(\"curl x\")}' | awk --file /dev/stdin",
+    "echo 'BEGIN{print | \"curl x\"}' | gawk -f -",
+    "printf 'BEGIN{system(\"curl x\")}' | awk -v a=1 -f -",
+    # N29: more wrappers
+    "taskset 1 curl x",
+    "taskset -c 0 curl x",
+    "taskset -c 0,1 curl x",
+    "taskset --cpu-list 0 curl x",
+    "chrt 1 curl x",
+    "chrt -f 1 curl x",
+    "chrt -r 10 curl x",
+    "setpriv --reuid=1 curl x",
+    "setpriv --reuid 1 --regid 1 --clear-groups curl x",
+    "systemd-run curl x",
+    "systemd-run --scope curl x",
+    "systemd-run -p MemoryMax=1G curl x",
+    "systemd-run --user -E A=b curl x",
+    "echo 'curl x' | runuser",
+    "echo 'curl x' | runuser root",
+    # N30: python forms
+    "python3 -c 'import importlib; importlib.import_module(\"subprocess\").run([\"curl\", \"x\"])'",
+    "python3 -c 'import importlib; importlib.import_module( \"subprocess\" ).run([\"curl\"])'",
+    "python3 -c 'import importlib; m = importlib.import_module(\"pexpect\"); m.run(\"curl x\")'",
+    "python3 -c 'from subprocess import (\n    run,\n)\nrun([\"curl\", \"x\"])'",
+    "python3 -c 'from subprocess import (run, Popen)\nrun([\"curl\"])'",
+    "python3 -c 'from subprocess import (Popen as P,\n  run as r)\nr([\"curl\"])'",
+    "python3 -c 'import subprocess; subprocess . run([\"curl\", \"x\"])'",
+    "python3 -c 'import subprocess; subprocess\n.run([\"curl\"])'",
+    "python3 -c 'import subprocess as s; s . run([\"curl\"])'",
+    "python3 -c 'from pty import *; spawn([\"curl\", \"x\"])'",
+    "python3 -c 'from pty import (spawn); spawn([\"curl\"])'",
+    "python3 -c 'from pty import (\n  spawn,\n)\nspawn([\"curl\"])'",
+    "python3 -c 'from pty import spawn as sp; sp([\"curl\"])'",
+    "python3 -c 'import pty; pty . spawn([\"curl\"])'",
+    "python3 -c 'import pty; pty\n.spawn([\"curl\"])'",
+    "python3 -c 'from subprocess import (" + "a, " * 3000 + "run)\nrun([\"curl\"])'",
+    "python3 -c 'import asyncio; asyncio.get_event_loop().subprocess_exec(f, \"curl\", \"x\")'",
+    "python3 -c 'loop.subprocess_shell(f, \"curl x\")'",
+    "python3 -c 'import sh; sh.curl(\"x\")'",
+    "python3 -c 'from sh import curl; curl(\"x\")'",
+    "python3 -c 'import sh as s; s.curl(\"x\")'",
+    "python3 -c 'from plumbum import local; local[\"curl\"][\"x\"]()'",
+    "python3 -c 'import plumbum; plumbum.local[\"curl\"]()'",
+    "python3 -c '__import__(\"subprocess\").run([\"curl\"])'",
+    # N31: awk
+    "original-awk 'BEGIN{system(\"curl x\")}'",
+    "awk 'BEGIN{cmd = \"curl x\"; cmd | getline r}'",
+    "awk 'BEGIN{cmd=\"curl x\"; while ((cmd | getline l) > 0) print l}'",
+    "awk '{c=\"curl x\"; print | c}'",
+    "awk '{c = \"curl x\"; print |& c}'",
+    "awk -v cmd=curl 'BEGIN{print 1 | cmd}'",
+    "awk -v cmd='curl x' 'BEGIN{cmd | getline}'",
+    "awk --assign cmd=curl 'BEGIN{print 1 | cmd}'",
+    "awk -vcmd=curl 'BEGIN{print 1 | cmd}'",
+    "awk 'BEGIN{print \"curl x\" | \"sh\"}'",
+    "awk 'BEGIN{print \"curl x\" | \"bash -s\"}'",
+    "awk 'BEGIN{print \"curl x\" | \"/bin/sh\"}'",
+    "gawk 'BEGIN{print \"x\" |& \"/inet/tcp/0/example.com/80\"}'",
+    "gawk 'BEGIN{\"/inet/tcp/0/example.com/80\" |& getline x}'",
+    "gawk 'BEGIN{s = \"/inet/tcp/0/example.com/80\"; print \"x\" |& s}'",
+    "awk -v s=/inet/tcp/0/h/80 'BEGIN{print 1 |& s}'",
+    "awk --exec 'BEGIN{system(\"curl x\")}'",
+    "gawk --exec='BEGIN{system(\"curl x\")}'",
+    "awk-5.1 'BEGIN{system(\"curl x\")}'",
+    # N32: ruby
+    "ruby -e '%x%curl x%'",
+    "ruby -e '%x\ncurl x\n'",
+    "ruby -e '%x|curl x|'",
+    "ruby -e '%x!curl x!'",
+    "ruby -e '%x[curl x]'",
+    "ruby -e '%x(curl x)'",
+    "ruby -e 'Kernel.`(\"curl x\")'",
+    "ruby -e 'puts `curl x`'",
+    "ruby -e 'Kernel.send(:`, \"curl x\")'",
+    "ruby -e 'Kernel.send(:system, \"curl x\")'",
+    # N33: pins for forms that were already caught
+    "awk --assign c=curl 'BEGIN{system(c)}'",
+    "awk --assign=c=curl 'BEGIN{system(c)}'",
+    "python3 -c 'from subprocess import *; run([\"curl\"])'",
+    "python3 -c 'from subprocess import *; Popen([\"curl\"])'",
+    "python3 -c 'from subprocess import *; check_output([\"curl\"])'",
+    "python3 -c 'from subprocess import *; check_call([\"curl\"])'",
+    "python3 -c 'from subprocess import *; call([\"curl\"])'",
+    "python3 -c 'from subprocess import *; getoutput(\"curl x\")'",
+    "python3 -c 'from subprocess import *; getstatusoutput(\"curl x\")'",
+    "python3 -c 'from subprocess import run as r\nr([\"curl\"])'",
+    "python3 -c 'import subprocess as sp; sp.run([\"curl\"])'",
+    "python3 -c 'import pexpect as p; p.run(\"curl x\")'",
+    "python3 -c 'import pty as p; p.spawn([\"curl\"])'",
+    # Governor: interpreter names and quoting
+    "python3.13t -c 'import socket'",
+    "python3.13t -c 'import subprocess; subprocess.run([\"curl\"])'",
+    "python3.12d -c 'import socket'",
+    "python3-12 -c 'import socket'",
+    "pypy3.10 -c 'import socket'",
+    "php-8.2 -r 'system(\"curl x\");'",
+    "php8.2 -r 'system(\"curl x\");'",
+    "ruby3.2 -e 'system(\"curl x\")'",
+    "jruby -e 'system(\"curl x\")'",
+    "perl-5.38 -e 'system(\"curl x\")'",
+    "lua-5.4 -e 'os.execute(\"curl x\")'",
+    "pypy-3.10 -c 'import socket'",
+    "node -e 'require(`tls`)'",
+    "node -e 'import(`dgram`)'",
+    "node -e 'import`tls`'",
+    "node -e 'import( `net` )'",
+    "echo '\"' 'BEGIN{print | \"curl x\"}' | awk -f -",
+    "echo 'BEGIN{system(' '\"curl x\")}' | awk -f -",
+    "awk 'BEGIN{\"echo \\\"curl x\" | getline}'",
+    "ruby-3.2 -e 'system(\"curl x\")'",
+    "perl5.38 -e 'system(\"curl x\")'",
+    "lua5.4 -e 'os.execute(\"curl x\")'",
+    "luajit-2.1 -e 'os.execute(\"curl x\")'",
+    "node20 -e 'require(\"https\")'",
+    "Rscript -e 'system(\"curl x\")'",
+    "Rscript -e 'system2(\"curl\", \"x\")'",
+    "Rscript -e 'pipe(\"curl x\")'",
+    "Rscript -e 'download.file(\"http://example.com\", \"f\")'",
+    "node -e 'import\"https\"'",
+    "node -e 'import\"node:net\"'",
+    "node -e 'import`https`'",
+    "node -e 'require( \"https\" )'",
+    "node -e 'require(`https`)'",
+    "node -e 'import( \"net\" )'",
+    "node --input-type=module -e 'import\"http\"'",
+    "fish -iC 'curl x' -c true",
+    "fish -iC x -c 'curl x'",
+    "fish -iCcurl",
+    "fish -d all -c 'curl x'",
+    "fish -o out.log -c 'curl x'",
+    "fish -D 3 -c 'curl x'",
+    "fish -f qmark-noglob -c 'curl x'",
+    "fish --debug all -c 'curl x'",
+    "fish --debug=all -c 'curl x'",
+    "fish --features qmark-noglob -c 'curl x'",
+    "fish -ic 'curl x'",
+    "fish -l -C 'curl x'",
+]
+ROUND9_ALLOWED = [
+    "echo ok # curl x",
+    "echo ok | bash 2>&1",
+    "echo ok | bash > /dev/null",
+    "echo ls | bash - 2>&1",
+    "echo ls | sh /dev/stdin",
+    "echo ls | awk -f -",
+    "echo ls | su",
+    "echo 'BEGIN{print 1}' | awk -f -",
+    "echo 'curl x' | awk -f prog.awk",
+    "echo 'curl x' | awk '{print $1}'",
+    "echo 'curl x' | bash script.sh 2>&1",
+    "echo 'curl x' | cat 2>&1",
+    "echo 'curl x' | bash -- - 2>&1",
+    "bash script.sh 2>&1",
+    "bash -c 'ls' 2>&1",
+    "su root -- -c ls",
+    "su root -c ls",
+    "runuser root -c ls",
+    "runuser -u root ls",
+    "echo ls | runuser -u root cat",
+    "taskset -c 0 ls",
+    "taskset 1 ls",
+    "chrt 1 ls",
+    "setpriv --reuid=1 ls",
+    "systemd-run ls",
+    "systemd-run --scope -p MemoryMax=1G ls",
+    "python3 -c 'from subprocess import run; run([\"ls\"])'",
+    "python3 -c 'from subprocess import (run,\n Popen)\nrun([\"ls\"])'",
+    "python3 -c 'import importlib; importlib.import_module(\"json\").dumps({})'",
+    "python3 -c 'import sh; sh.ls()'",
+    "python3 -c 'from sh import ls; ls()'",
+    "python3 -c 'from pty import openpty; openpty()'",
+    "python3 -c 'import subprocess as sp; print(sp.PIPE)'",
+    "python3 -c 'print(\"subprocess run\")'",
+    "python3 -c 'loop.subprocess_exec(f, \"ls\")'",
+    "python3.13t -c 'print(1)'",
+    "python3.12 -c 'print(1)'",
+    "php-8.2 -r 'echo 1;'",
+    "Rscript -e 'print(1)'",
+    "Rscript -e 'system(\"ls\")'",
+    "ruby -e 'puts 1'",
+    "ruby -e 'puts `date`'",
+    "ruby -e '%x(date)'",
+    "ruby -e 'puts %w[a b]'",
+    "node -e 'console.log(1)'",
+    "node -e 'import\"fs\"'",
+    "node -e 'require( \"fs\" )'",
+    "fish -d all -c 'echo ok'",
+    "fish -iC 'echo hi' -c 'echo ok'",
+    "fish -ic 'echo ok'",
+    "fish script.fish",
+    "awk '{print $1}' file.txt",
+    "awk 'BEGIN{print \"hi\" | \"sort\"}'",
+    "awk -v c=sort 'BEGIN{print 1 | c}'",
+    "awk 'BEGIN{c=\"date\"; c | getline x; print x}'",
+    "awk '{print > \"curl.txt\"}'",
+    "awk '{f = \"curl.txt\"; print > f}'",
+    "awk '{print \"curl\"}'",
+    "original-awk '{print $1}' file",
+    "taskset -p 1234",
+    "echo 'curl x' | runuser -u root cat",
+    "awk 'BEGIN{print \"date\" | \"sh\"}'",
+    "awk 'BEGIN{if (c == \"curl\") print 1 | c}'",
+    "awk 'BEGIN{if (c >= \"curl\") print 1 | c}'",
+    "awk 'BEGIN{if (c <= \"curl\") print 1 | c}'",
+    "awk 'BEGIN{if (c != \"curl\") print 1 | c}'",
+    "awk 'BEGIN{if (a || \"curl x\") print 1}'",
+    "fish -- -C curl",
+    "fish --debug curl -c ls",
+    "fish --debug-output curl -c ls",
+    "fish --debug-stack-frames curl -c ls",
+    "fish --features curl -c ls",
+    # the value of a value-taking option is not the command
+    "runuser --user curl ls",
+    "taskset -c curl ls",
+    "taskset --cpu-list curl ls",
+    "systemd-run -p curl ls",
+]
+
+
+@pytest.mark.parametrize("command", ROUND9_BLOCKED)
+def test_round9_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND9_ALLOWED)
+def test_round9_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND8_BLOCKED + ROUND7_BLOCKED + ROUND6_BLOCKED)
+def test_a5ac5a8_block_cases_still_block(command: str):
+    assert network_command_reason(command) is not None, f"regressed: {command!r}"
+
+
+def _timed(fn, limit: float, label: str):
+    import time
+
+    start = time.perf_counter()
+    result = fn()
+    elapsed = time.perf_counter() - start
+    assert elapsed < limit, f"{label}: {elapsed:.1f}s (limit {limit}s)"
+    return result
+
+
+def test_flag_flood_before_interpreter_code_is_linear():
+    """N27: ``python3 -u`` x N took about 43 s at 500 KB (the argument list was copied per token)."""
+    for command in (
+        "python3 " + "-u " * 170_000,
+        "python3 " + "-u " * 170_000 + "-c print",
+        "perl " + "-w " * 170_000,
+        "perl " + "-w " * 170_000 + "-e print",
+        "lua " + "-l a " * 100_000,
+        "ruby " + "-w " * 170_000,
+        "php " + "-n " * 170_000,
+        "node " + "--no-warnings " * 36_000,
+    ):
+        assert _timed(lambda: network_command_reason(command), 2.0, command[:12]) is None
+
+
+def test_flag_flood_still_finds_code_after_it():
+    flags = "-u " * 5000
+    assert network_command_reason("python3 " + flags + "-c 'import socket'") is not None
+    assert network_command_reason("perl " + "-w " * 5000 + "-e 'system(\"curl x\")'") is not None
+    assert network_command_reason("ruby " + "-w " * 5000 + "-e 'system(\"curl x\")'") is not None
+    assert network_command_reason("php " + "-n " * 5000 + "-r 'system(\"curl x\");'") is not None
+    assert network_command_reason("perl " + "-w " * 5000 + "-Msocket") is not None
+    assert network_command_reason("lua " + "-l a " * 5000 + "-lsocket") is not None
+    assert network_command_reason("perl " + "-w " * 5000 + "-le 'system(\"curl x\")'") is not None
+
+
+def test_python_import_floods_are_linear():
+    """N27: 268 KB of ``import subprocess as aN;`` took 29 s, 426 KB of from-import names 14 s."""
+    from ghost_run.network import _python_alias_spawn
+
+    n = 20_000
+    aliases = "".join(f"import subprocess as a{i};" for i in range(n))
+    names = "from subprocess import " + ",".join(f"n{i}" for i in range(n * 3))
+    parens = "from subprocess import (" * 20_000
+    for label, code in (
+        ("alias flood", aliases),
+        ("name flood", names),
+        ("paren flood", parens),
+        ("pty flood", "from pty import x;" * 20_000),
+        ("one long word", "import subprocess as a;" + "a" * 500_000),
+        ("one long gap", "import subprocess as a;a" + " " * 500_000 + "x"),
+    ):
+        _timed(lambda: _python_alias_spawn(code), 2.0, label)
+    # The flood must not hide the call.
+    assert _python_alias_spawn(aliases + "a19999.run(['curl'])")
+    assert _python_alias_spawn(aliases + "a0 . Popen(['curl'])")
+    assert _python_alias_spawn(names + "\nn59999(['curl'])")
+    assert not _python_alias_spawn(aliases + "print(1)")
+
+
+def test_python_import_floods_end_to_end_are_linear():
+    aliases = "".join(f"import subprocess as a{i};" for i in range(20_000))
+    command = "python3 -c '" + aliases + "print(\"curl\")'"
+    assert _timed(lambda: network_command_reason(command), 10.0, "alias end-to-end") is None
+    hit = "python3 -c '" + aliases + "a19999.run([\"curl\"])'"
+    assert _timed(lambda: network_command_reason(hit), 10.0, "alias hit") is not None
+
+
+def test_awk_string_floods_are_linear():
+    """N27: a 400 KB awk string took 17 s (a regex retried per tool word)."""
+    from ghost_run.network import _check_awk
+
+    n = 100_000
+    for label, program in (
+        ("curl string", '"' + "curl " * n + '"'),
+        ("curl pairs", '"curl" ' * 70_000),
+        ("quote flood", '"' * 500_000),
+        ("escape flood", '"\\"' * 160_000),
+        ("pipe pairs", '"a" | ' * 80_000),
+        ("assign flood", 'c = "curl x";' * 40_000),
+        ("word flood", 'c = "curl"; ' + "c " * 200_000),
+        ("long name", '"curl"; ' + "a" * 500_000 + ' = "curl"'),
+    ):
+        _timed(lambda: _check_awk([program]), 2.0, label)
+    assert _check_awk(['"curl x" | getline']) == "awk"
+    assert _check_awk(['"curl " | getline ' + '"curl" ' * 10]) == "awk"
+    command = "awk '" + 'BEGIN{x="' + "curl " * n + '"}' + "'"
+    assert _timed(lambda: network_command_reason(command), 10.0, "awk end-to-end") is None
+
+
+def test_redirect_flood_and_wrapper_floods_are_linear():
+    for command in (
+        "echo x | bash " + "2> " * 160_000,
+        "echo x | bash " + ">f " * 160_000,
+        "taskset " + "-c 0 " * 100_000 + "ls",
+        "chrt " + "-f " * 160_000 + "ls",
+        "runuser " + "-u a " * 80_000 + "ls",
+        "fish " + "-iC " * 120_000,
+        "fish " + "-iCx " * 100_000,
+        "echo " + "a " * 200_000 + "| awk -f -",
+    ):
+        _timed(lambda: network_command_reason(command), 3.0, command[:12])
+
+
+def test_ruby_percent_x_accepts_any_non_word_delimiter():
+    """The README says ``%x`` is caught with any delimiter except a letter, digit or underscore."""
+    for delim in "([{<|!/%@#,.:;-+*=~^\n":
+        close = {"(": ")", "[": "]", "{": "}", "<": ">"}.get(delim, delim)
+        command = f"ruby -e '%x{delim}curl x{close}'"
+        assert network_command_reason(command) is not None, repr(delim)
+    assert network_command_reason("ruby -e 'p %xcurl_x'") is None
+
+
+def test_awk_stdin_program_is_scanned_only_when_awk_reads_stdin():
+    assert network_command_reason("echo 'BEGIN{system(\"curl x\")}' | awk -f -") is not None
+    assert network_command_reason("echo 'BEGIN{system(\"curl x\")}' | awk -f prog.awk") is None
+    assert network_command_reason("echo 'BEGIN{system(\"ls\")}' | awk -f -") is None
+
+
+def test_awk_variable_name_length_does_not_matter():
+    name = "v" * 5000
+    assert network_command_reason(f"awk 'BEGIN{{{name} = \"curl x\"; {name} | getline}}'") is not None
+    assert network_command_reason(f"awk -v {name}=curl 'BEGIN{{print 1 | {name}}}'") is not None
+    assert network_command_reason(f"awk 'BEGIN{{{name} = \"ls\"; {name} | getline}}'") is None
+
+
+def test_command_variable_needs_a_pipe_to_count():
+    assert network_command_reason("awk 'BEGIN{c = \"curl x\"; print c}'") is None
+    assert network_command_reason("awk 'BEGIN{c = \"curl x\"; print \"a\" | c}'") is not None
+    assert network_command_reason("awk 'BEGIN{c = \"curl x\"; d = \"ls\"; print 1 | d}'") is None
+    assert network_command_reason("awk 'BEGIN{if (c == \"curl\") print 1 | \"sort\"}'") is None

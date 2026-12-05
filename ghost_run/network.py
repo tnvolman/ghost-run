@@ -108,6 +108,7 @@ _WRAPPERS: FrozenSet[str] = frozenset(
         "sudo", "doas", "env", "command", "builtin", "time", "nohup", "exec",
         "nice", "ionice", "timeout", "stdbuf", "setsid", "xargs", "watch", "chronic",
         "busybox", "parallel", "su", "script", "strace", "chroot",
+        "runuser", "taskset", "chrt", "setpriv", "systemd-run",
     }
 )
 _WRAPPER_VALUE_OPTS = {
@@ -125,11 +126,18 @@ _WRAPPER_VALUE_OPTS = {
     "script": {"-c", "--command"},
     "strace": {"-e", "-o", "-p", "-s", "-S", "-u", "-P", "-a"},
     "chroot": {"-u", "-g", "--userspec", "--groups"},
+    "runuser": {"-u", "-g", "-G", "-s", "-c", "--user", "--group", "--supp-group", "--shell", "--command"},
+    "taskset": {"-c", "--cpu-list"},
+    "systemd-run": {"-p", "-E", "-u", "-H", "-M"},
 }
+# ``taskset MASK cmd`` and ``chrt PRIORITY cmd`` take a leading operand that is
+# not the command, so the guard tries both readings.
+_WRAPPER_SKIP_POSITIONAL = frozenset({"taskset", "chrt"})
 # -c on su/script is a command *string*, scanned like env -S.
 _WRAPPER_COMMAND_OPTS = {
     "su": frozenset({"-c", "--command"}),
     "script": frozenset({"-c", "--command"}),
+    "runuser": frozenset({"-c", "--command"}),
 }
 _SHELLS: FrozenSet[str] = frozenset({
     "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "rbash", "csh", "tcsh",
@@ -141,8 +149,8 @@ _KEYWORDS: FrozenSet[str] = frozenset(
 # Interpreters: block inline code (``-c`` / ``-e``) or stdin code that looks
 # like it uses the network, and a few network ``-m`` modules.
 _INTERPRETER = re.compile(
-    r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|ruby[0-9.]*|perl[0-9.]*|"
-    r"php[0-9.]*|lua[0-9.\-]*|luajit[0-9.\-]*|rscript|pwsh|powershell)$"
+    r"^(?:python[-0-9.]*[dtm]{0,2}|pypy[-0-9.]*|node[0-9.]*|nodejs[0-9.]*|deno|bun|"
+    r"j?ruby[-0-9.]*|perl[-0-9.]*|php[-0-9.]*|lua[-0-9.]*|luajit[-0-9.]*|rscript|pwsh|powershell)$"
 )
 _INLINE_FLAGS = {"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "-command", "-Command"}
 _NETWORK_PY_MODULES = (
@@ -153,10 +161,11 @@ _NODE_NET = r"(?:node:)?(?:https?|http2|net|tls|dgram|dns(?:/promises)?)"
 _NETWORK_CODE = re.compile(
     r"(?i)(urllib|urlopen|requests\b|httpx|aiohttp|http\.client|http\.server|"
     r"socket|smtplib|ftplib|telnetlib|imaplib|poplib|paramiko|websocket|"
-    r"xmlhttprequest|\bfetch\s*\(|require\(\s*['\"]" + _NODE_NET + r"['\"]\s*\)|"
-    r"import\(\s*['\"]" + _NODE_NET + r"['\"]|"
-    r"import\s+['\"]" + _NODE_NET + r"['\"]|"
-    r"from\s+['\"]" + _NODE_NET + r"['\"]|net/http|net::http|lwp|"
+    r"xmlhttprequest|\bfetch\s*\(|download\.file|\bcurl::|"
+    r"require\(\s*['\"`]" + _NODE_NET + r"['\"`]\s*\)|"
+    r"import\(\s*['\"`]" + _NODE_NET + r"['\"`]|"
+    r"import\s*['\"`]" + _NODE_NET + r"['\"`]|"
+    r"from\s+['\"`]" + _NODE_NET + r"['\"`]|net/http|net::http|lwp|"
     r"io::socket|open-uri|open_uri|uri\.open|net/(?:http|https|ftp|smtp|imap|pop|telnet)|\bnet::|http::tiny|www::|mojo::useragent|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
     r"invoke-webrequest|invoke-restmethod|webclient)"
 )
@@ -168,17 +177,25 @@ _NETWORK_CODE = re.compile(
 # alternative per API so that no token is covered twice.
 _SPAWN_CALL = re.compile(r"(?i)(?:child_process\b|Bun\.spawn(?:Sync)?\b)")
 _PYTHON_SPAWN = re.compile(
-    r"(?i)(?:\b(?:system|popen|posix_spawnp?|exec[lv][pe]{0,2}|spawn[lv][pe]{0,2})\b|"
-    r"subprocess\.\w+|pty\.spawn|\bfrom\s+pty\s+import\b[^;\n]*\bspawn\b|"
-    r"ctypes\b|\bcreate_subprocess_\w+|\bpexpect\b)"
+    r"(?i)(?:\b(?:system|popen|posix_spawnp?|exec[lv][pe]{0,2}|spawn[lv][pe]{0,2}|"
+    r"getoutput|getstatusoutput|subprocess_(?:exec|shell))\b|"
+    r"\bsubprocess\s*\.\s*\w+|\bpty\s*\.\s*spawn|ctypes\b|\bcreate_subprocess_\w+|"
+    r"\b(?:pexpect|plumbum)\b|\b(?:from|import)\s+sh\b)"
 )
-# Aliased and indirect python spawns: ``import subprocess as sp; sp.run``,
-# ``from subprocess import run``, ``__import__("subprocess").run``.
+# Aliased and indirect python spawns. Everything below is one pass over the
+# snippet (no search per alias), so a flood of imports stays linear.
 _PY_ALIAS_IMPORT = re.compile(r"\b(subprocess|pexpect|pty)\s+as\s+(\w+)")
-_PY_FROM_SUBPROCESS = re.compile(r"\bfrom\s+subprocess\s+import\s+([^;\n]+)")
-_PY_DUNDER_IMPORT = re.compile(
-    r"__import__\(\s*['\"](?:(?:subprocess|pexpect)['\"]\s*\)|pty['\"]\s*\)\s*\.\s*spawn)"
+_PY_FROM_IMPORT = re.compile(r"\bfrom\s+(subprocess|pty)\s+import\b")
+_PY_IMPORT_TAIL = re.compile(r"[^;\n]*")
+# pexpect and plumbum need no entry here: _PYTHON_SPAWN already matches the word.
+_PY_STRING_IMPORT = re.compile(
+    r"\(\s*['\"`]subprocess['\"`]\s*[,)]|"
+    r"\(\s*['\"`]pty['\"`]\s*,?\s*\)\s*\.\s*spawn"
 )
+_PY_NAMES = re.compile(r"\w+|\*")
+_WORD = re.compile(r"\w+")
+_AFTER_OPEN_PAREN = re.compile(r"\s*\(")
+_AFTER_DOT_MEMBER = re.compile(r"\s*\.\s*(\w+)")
 _PY_SUBPROCESS_CALLS = (
     "run", "call", "Popen", "check_output", "check_call", "getoutput", "getstatusoutput",
 )
@@ -344,7 +361,9 @@ def _command_opt_values(wrapper: str, args: List[str]) -> List[str]:
     while i < len(args):
         tok = args[i]
         if tok == "--":
-            break
+            # ``su root -- -c CMD``: su passes -c on to the shell, so keep looking.
+            i += 1
+            continue
         if tok.startswith("--"):
             name, sep, value = tok.partition("=")
             if name in opts:
@@ -463,6 +482,8 @@ def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
             # chroot newroot [command ...]; skip the new root.
             i += 1
         candidates.append(args[i:])
+        if wrapper in _WRAPPER_SKIP_POSITIONAL and i < len(args):
+            candidates.append(args[i + 1 :])
     if wrapper in _WRAPPER_COMMAND_OPTS:
         # ``su root -c CMD`` and ``script /dev/null -c CMD``: the option can
         # follow the user or file operand, so look through every argument.
@@ -470,6 +491,29 @@ def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
             if more not in extras:
                 extras.append(more)
     return candidates, extras, capped
+
+
+_OUT_REDIRECT = re.compile(r"^[0-9&]*>>?(.*)$")
+
+
+def _strip_output_redirects(args: List[str]) -> List[str]:
+    """Drop ``2>``, ``>file`` and ``> file`` from a shell's arguments.
+
+    ``echo curl | bash 2>&1`` still reads its script from stdin, so a
+    redirect must not look like a script path.
+    """
+    kept: List[str] = []
+    skip = False
+    for tok in args:
+        if skip:
+            skip = False
+            continue
+        redirect = _OUT_REDIRECT.match(tok)
+        if redirect:
+            skip = not redirect.group(1)
+            continue
+        kept.append(tok)
+    return kept
 
 
 def _is_bare_shell(args: List[str]) -> bool:
@@ -480,6 +524,7 @@ def _is_bare_shell(args: List[str]) -> bool:
     positional words follow (``bash -s -- a b``). A cluster that cannot be
     classified fails closed (treated as bare) so the piped text is scanned.
     """
+    args = _strip_output_redirects(args)
     i = 0
     n = len(args)
     saw_s = False
@@ -487,7 +532,7 @@ def _is_bare_shell(args: List[str]) -> bool:
         tok = args[i]
         if tok == "--" or tok == "-":
             # ``-`` and ``--`` both end the options. ``bash -`` reads stdin.
-            return saw_s or i + 1 >= n
+            return saw_s or i + 1 >= n or (tok == "--" and args[i + 1] in _STDIN_PATHS)
         if _is_c_flag(tok):
             return False
         if _shell_value_opt(tok):
@@ -510,7 +555,7 @@ def _is_bare_shell(args: List[str]) -> bool:
                 saw_s = True
             i += 1
             continue
-        return saw_s
+        return saw_s or tok in _STDIN_PATHS
     return True
 
 
@@ -529,6 +574,10 @@ def _stage_is_bare_shell(toks: List[str], depth: int, budget: List[int]) -> bool
     # ``su`` and ``sudo -s`` / ``sudo -i`` start a shell. With no command
     # string it reads the script from stdin.
     if program == "su" and not extras:
+        return True
+    if program == "runuser" and not extras and not any(
+        t in ("-u", "--user") or t.startswith("--user=") for t in toks[1:]
+    ):
         return True
     if program == "sudo" and _sudo_runs_shell(toks[1:]) and not any(candidates):
         return True
@@ -554,6 +603,7 @@ def _check_pipe_to_shell(
 ) -> Optional[str]:
     """``echo curl x | sh``: treat echo/printf operands as a script for a bare shell."""
     shell_at = None
+    awk_stdin = False
     for idx, segment in enumerate(pipeline):
         toks = _tokens(segment)
         i = 0
@@ -567,6 +617,11 @@ def _check_pipe_to_shell(
         if toks and _stage_is_bare_shell(toks, depth, budget):
             shell_at = idx
             break
+        if toks and _AWK_PROGRAM.match(_program_name(toks[0])) and _awk_parse(toks[1:])[2]:
+            # ``echo 'BEGIN{...}' | awk -f -``: awk reads its program from stdin.
+            shell_at = idx
+            awk_stdin = True
+            break
     if shell_at is None or shell_at == 0:
         return None
     for segment in pipeline[:shell_at]:
@@ -578,6 +633,10 @@ def _check_pipe_to_shell(
             continue
         pieces = _echo_script_args(prog, toks[1:])
         if not pieces:
+            continue
+        if awk_stdin:
+            if any(_check_awk([], [text]) for text in [" ".join(pieces)] + pieces):
+                return "awk"
             continue
         hit = network_text_match(" ".join(pieces), depth + 1, budget)
         if hit:
@@ -777,22 +836,53 @@ def _check_shell(args: List[str], depth: int, budget: List[int]) -> Optional[str
     return None
 
 
+# ``-o FILE`` is handled with the other shells' value flags in _check_shell.
+_FISH_VALUE_LETTERS = "CdDf"
+_FISH_VALUE_LONG = frozenset({"--debug", "--debug-output", "--debug-stack-frames", "--features"})
+
+
 def _fish_init_commands(args: List[str]) -> tuple:
-    """Split fish's ``-C`` / ``--init-command`` values out of *args*."""
+    """Split fish's ``-C`` / ``--init-command`` values out of *args*.
+
+    Other fish flags that take a value (``-d CATEGORIES``,
+    ``-D N``, ``-f FEATURES`` and their long forms (``-o`` is left to the shared shell walk)) are dropped with their
+    value, so that value is not mistaken for a script path. A short cluster
+    such as ``-iC`` or ``-iCcmd`` is split at its first value letter.
+    """
     inits: List[str] = []
     rest: List[str] = []
     i = 0
-    while i < len(args):
+    n = len(args)
+    while i < n:
         tok = args[i]
-        if tok in ("-C", "--init-command") and i + 1 < len(args):
+        if tok == "--":
+            rest.extend(args[i:])
+            break
+        if tok == "--init-command" and i + 1 < n:
             inits.append(args[i + 1])
             i += 2
         elif tok.startswith("--init-command="):
             inits.append(tok.split("=", 1)[1])
             i += 1
-        elif tok.startswith("-C") and len(tok) > 2 and not tok.startswith("--"):
-            inits.append(tok[2:])
-            i += 1
+        elif tok.startswith("--"):
+            if tok in _FISH_VALUE_LONG and i + 1 < n:
+                i += 2
+            else:
+                rest.append(tok)
+                i += 1
+        elif tok.startswith("-") and len(tok) > 1:
+            k = next((k for k in range(1, len(tok)) if tok[k] in _FISH_VALUE_LETTERS), 0)
+            if not k:
+                rest.append(tok)
+                i += 1
+                continue
+            attached = tok[k + 1 :]
+            value = attached if attached else (args[i + 1] if i + 1 < n else "")
+            if tok[k] == "C" and value:
+                inits.append(value)
+            if k > 1:
+                rest.append(tok[:k])
+            i += 1 if attached else 2
         else:
             rest.append(tok)
             i += 1
@@ -868,11 +958,12 @@ def _check_tokens(
             return f"{base} {sub}"
         # bun -e (and similar) is an interpreter, not a package-manager subcommand.
 
-    if program in {"awk", "gawk", "mawk", "nawk"}:
+    if _AWK_PROGRAM.match(program):
         return _check_awk(args)
 
     if _INTERPRETER.match(program):
-        return _check_interpreter(program, args, full)
+        # jruby takes ruby's flags and code, so check it as ruby.
+        return _check_interpreter(program[1:] if program.startswith("jruby") else program, args, full)
     return None
 
 
@@ -882,32 +973,62 @@ _RUBY_REQUIRE_FLAG = re.compile(r"^-r(.+)$")
 
 _RUBY_PHP_SPAWN = re.compile(
     r"(?i)(?:\bsystem\b|\bexec\b|\bshell_exec\b|\bpassthru\b|"
-    r"\bpopen\b|\bproc_open\b|\bpcntl_exec\b|\bspawn\b|\bIO\.popen\b|\bOpen3\b|%x[^\w\s%])"
+    r"\bpopen\b|\bproc_open\b|\bpcntl_exec\b|\bspawn\b|\bIO\.popen\b|\bOpen3\b|%x[^\w]|`)"
 )
+_R_SPAWN = re.compile(r"(?i)\b(?:system2?|shell|pipe)\s*\(")
 _LUA_SPAWN = re.compile(r"(?i)(?:os\.execute|io\.popen)")
 _AWK_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bpopen\b)")
 
 
+def _import_names(code: str, start: int) -> tuple:
+    """Names in the tail of a ``from X import ...`` statement, and where it ends.
+
+    The tail runs to the next ``;`` or newline, or, for ``(``, to the closing
+    ``)`` (or the end of the snippet). The caller resumes searching after it,
+    so every character is read once. There is no length cap: a cap would let
+    padding push the real name past it.
+    """
+    pos = start
+    while pos < len(code) and code[pos] in " \t":
+        pos += 1
+    if pos < len(code) and code[pos] == "(":
+        end = code.find(")", pos)
+        end = end if end >= 0 else len(code)
+    else:
+        end = _PY_IMPORT_TAIL.match(code, pos).end()
+    return _PY_NAMES.findall(code[pos:end]), max(end, start + 1)
+
+
 def _python_alias_spawn(code: str) -> bool:
-    """True when *code* imports subprocess/pexpect/pty under another name and calls it."""
-    if _PY_DUNDER_IMPORT.search(code):
+    """True when *code* spawns through subprocess/pexpect/pty under another name."""
+    if _PY_STRING_IMPORT.search(code):
         return True
-    for mod, alias in _PY_ALIAS_IMPORT.findall(code):
-        member = r"spawn\b" if mod == "pty" else r"\w+"
-        if re.search(r"\b" + re.escape(alias) + r"\s*\.\s*" + member, code):
+    aliases = {alias: mod for mod, alias in _PY_ALIAS_IMPORT.findall(code)}
+    bound = set()
+    pos = 0
+    while True:
+        match = _PY_FROM_IMPORT.search(code, pos)
+        if match is None:
+            break
+        names, pos = _import_names(code, match.end())
+        if match.group(1) == "pty":
+            if "*" in names or "spawn" in names:
+                return True
+        else:
+            bound.update(names)
+            if "*" in names:
+                bound.update(_PY_SUBPROCESS_CALLS)
+    if not aliases and not bound:
+        return False
+    for word in _WORD.finditer(code):
+        name = word.group()
+        if name in bound and _AFTER_OPEN_PAREN.match(code, word.end()):
             return True
-    for names in _PY_FROM_SUBPROCESS.findall(code):
-        bound = []
-        for part in names.strip(" ()").split(","):
-            part = part.strip(" ()")
-            if not part:
-                continue
-            if part == "*":
-                bound.extend(_PY_SUBPROCESS_CALLS)
-            else:
-                bound.append(part.split()[-1])
-        if bound and re.search(r"\b(?:" + "|".join(re.escape(b) for b in bound) + r")\s*\(", code):
-            return True
+        mod = aliases.get(name)
+        if mod is not None:
+            member = _AFTER_DOT_MEMBER.match(code, word.end())
+            if member and (mod != "pty" or member.group(1) == "spawn"):
+                return True
     return False
 
 
@@ -931,6 +1052,8 @@ def _code_looks_like_network(code: str, program: str = "") -> bool:
     if program.startswith(("ruby", "php")) and _RUBY_PHP_SPAWN.search(code):
         return True
     if program.startswith("lua") and _LUA_SPAWN.search(code):
+        return True
+    if program == "rscript" and _R_SPAWN.search(code):
         return True
     return False
 
@@ -988,27 +1111,78 @@ _AWK_LONG_VALUE = frozenset({
     "--assign", "--field-separator", "--file", "--include", "--load",
     "--source", "--exec",
 })
-# ``print | "curl x"`` and ``"curl x" | getline``: a pipe next to a quoted
-# command that names a network tool.
-_AWK_PIPE = re.compile(
-    r"(?i)(?:\|&?\s*\"[^\"]*\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b|"
-    r"\"[^\"]*\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b[^\"]*\"\s*\|&?\s*getline)"
-)
+# Awk programs, read in one linear pass over the string literals.
+#   print | "curl x"            "curl x" | getline        print |& "/inet/tcp/0/h/80"
+#   cmd = "curl x"; cmd | getline        print | cmd
+#   -v cmd=curl ... print | cmd         print | "sh"   (with a tool named in the program)
+_AWK_STRING = re.compile(r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"')
+_AWK_GETLINE = re.compile(r"\s*\|&?\s*getline\b")
+_STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
+_AWK_PROGRAM = re.compile(r"^(?:[gmn]?awk|original-awk)(?:-[0-9.]+)?$")
 
 
-def _check_awk(args: List[str]) -> Optional[str]:
-    """Scan an awk program for a spawn of a network tool.
+def _awk_pipe_before(script: str, pos: int) -> bool:
+    """True when the previous non-blank text before *pos* is ``|`` or ``|&``."""
+    j = pos - 1
+    while j >= 0 and script[j] in " \t\r\n":
+        j -= 1
+    if j >= 0 and script[j] == "&":
+        j -= 1
+    return j >= 0 and script[j] == "|" and not (j > 0 and script[j - 1] == "|")
 
-    Flags that take a value (``-v a=1``, ``-F :``, ``-f prog``, ``-i inplace``,
-    ``-W posix``, ``-e TEXT``, the long forms, and the attached forms ``-va=1``
-    and ``-F:``) are consumed so their value is not read as the program. A
-    ``-v`` value that names a tool counts too, because the program may run it
-    (``-v c=curl 'BEGIN{system(c)}'``).
-    """
+
+def _awk_assigned_name(script: str, pos: int) -> str:
+    """Name in ``name = <pos>`` (not ``==``, ``!=``, ``<=``, ``>=``), else ''."""
+    j = pos - 1
+    while j >= 0 and script[j] in " \t\r\n":
+        j -= 1
+    if j < 0 or script[j] != "=" or (j > 0 and script[j - 1] in "=!<>"):
+        return ""
+    j -= 1
+    while j >= 0 and script[j] in " \t\r\n":
+        j -= 1
+    end = j + 1
+    while j >= 0 and (script[j].isalnum() or script[j] == "_"):
+        j -= 1
+    return script[j + 1 : end]
+
+
+def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
+    tool_anywhere = bool(_SPAWN_TOOL.search(script)) or "/inet/" in script
+    if not tool_anywhere and not cmd_vars:
+        return False
+    cmd_vars = set(cmd_vars)
+    for lit in _AWK_STRING.finditer(script):
+        body = lit.group()
+        tool_in = bool(_SPAWN_TOOL.search(body)) or "/inet/" in body
+        if tool_in:
+            name = _awk_assigned_name(script, lit.start())
+            if name:
+                cmd_vars.add(name)
+        if not (_awk_pipe_before(script, lit.start()) or _AWK_GETLINE.match(script, lit.end())):
+            continue
+        if tool_in:
+            return True
+        words = body.strip('"').split()
+        if tool_anywhere and words and _program_name(words[0]) in _SHELLS:
+            return True
+    if cmd_vars:
+        for word in _WORD.finditer(script):
+            if word.group() in cmd_vars and (
+                _awk_pipe_before(script, word.start())
+                or _AWK_GETLINE.match(script, word.end())
+            ):
+                return True
+    return False
+
+
+def _awk_parse(args: List[str]) -> tuple:
+    """Split awk arguments into program texts, ``-v`` assignments, stdin-program flag."""
     i = 0
     n = len(args)
     scripts: List[str] = []
     assigns: List[str] = []
+    stdin_program = False
     while i < n:
         tok = args[i]
         if tok == "--":
@@ -1026,6 +1200,8 @@ def _check_awk(args: List[str]) -> Optional[str]:
                     scripts.append(value)
                 elif name == "--assign":
                     assigns.append(value)
+                elif name == "--file" and (value == "-" or value in _STDIN_PATHS):
+                    stdin_program = True
             i += 1
             continue
         if tok.startswith("-") and tok != "-":
@@ -1039,14 +1215,36 @@ def _check_awk(args: List[str]) -> Optional[str]:
                     scripts.append(value)
                 elif letter == "v":
                     assigns.append(value)
+                elif letter == "f" and (value == "-" or value in _STDIN_PATHS):
+                    stdin_program = True
             i += 1
             continue
         # The first operand is scanned even after -f/-e: it is a data file in
         # real awk, but a program text there should not slip through.
         scripts.append(tok)
         break
+    return scripts, assigns, stdin_program
+
+
+def _check_awk(args: List[str], extra_scripts: Optional[List[str]] = None) -> Optional[str]:
+    """Scan an awk program for a spawn of a network tool.
+
+    Flags that take a value (``-v a=1``, ``-F :``, ``-f prog``, ``-i inplace``,
+    ``-W posix``, ``-e TEXT``, the long forms, and the attached forms ``-va=1``
+    and ``-F:``) are consumed so their value is not read as the program. A
+    ``-v`` value that names a tool counts too, because the program may run it
+    (``-v c=curl 'BEGIN{system(c)}'``, ``-v c=curl '...print | c'``).
+    *extra_scripts* are program texts that arrive on stdin (``-f -``).
+    """
+    scripts, assigns, _ = _awk_parse(args)
+    scripts = scripts + list(extra_scripts or [])
+    cmd_vars = set()
+    for value in assigns:
+        name, sep, text = value.partition("=")
+        if sep and (_SPAWN_TOOL.search(text) or "/inet/" in text):
+            cmd_vars.add(name)
     for script in scripts:
-        if _AWK_PIPE.search(script):
+        if _awk_network_pipe(script, cmd_vars):
             return "awk"
         if _AWK_SPAWN.search(script) and (
             _SPAWN_TOOL.search(script) or any(_SPAWN_TOOL.search(v) for v in assigns)
@@ -1055,12 +1253,13 @@ def _check_awk(args: List[str]) -> Optional[str]:
     return None
 
 
-def _bundled_inline_code(tok: str, rest: List[str], program: str = "") -> Optional[str]:
-
+def _bundled_inline_code(
+    tok: str, args: List[str], start: int, program: str = ""
+) -> Optional[str]:
     """Return inline code after a clustered eval flag such as ``-le`` or ``-pe``.
 
     The first ``e`` or ``E`` in a short cluster starts the code: the rest of
-    the cluster, if any, plus the remaining arguments. Exact flags such as
+    the cluster, if any, plus the arguments from *start* on. Exact flags such as
     ``-e`` are handled separately.
     """
     if not tok.startswith("-") or tok.startswith("--") or tok in _INLINE_FLAGS or len(tok) < 3:
@@ -1071,7 +1270,8 @@ def _bundled_inline_code(tok: str, rest: List[str], program: str = "") -> Option
     for k, ch in enumerate(chars):
         if ch in letters:
             attached = chars[k + 1 :]
-            pieces = ([attached] if attached else []) + rest
+            # Slice only now: slicing per token made a long flag list quadratic.
+            pieces = ([attached] if attached else []) + args[start:]
             code = " ".join(pieces)
             return code or None
     return None
@@ -1133,7 +1333,7 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
         if tok in _INLINE_FLAGS and idx + 1 < len(args):
             code = " ".join(args[idx + 1 :])
             return f"{program} {tok}" if _code_looks_like_network(code, program) else None
-        bundled = _bundled_inline_code(tok, args[idx + 1 :], program)
+        bundled = _bundled_inline_code(tok, args, idx + 1, program)
         if bundled is not None:
             return f"{program} {tok}" if _code_looks_like_network(bundled, program) else None
     positional = [
