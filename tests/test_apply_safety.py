@@ -122,7 +122,7 @@ def test_failed_copy_leaves_no_temp_file_and_the_original(tmp_path: Path, monkey
     def boom(*_a, **_k):
         raise OSError(28, "No space left on device")
 
-    # Cover both the descriptor-relative path (os.rename) and the fallback (os.replace).
+    # The write path uses descriptor-relative os.rename.
     monkeypatch.setattr(apply_mod.os, "rename", boom)
     monkeypatch.setattr(apply_mod.os, "replace", boom)
     actions = apply_paths(state, ["f.txt"])
@@ -354,3 +354,53 @@ def test_cli_apply_requires_all_and_accepts_it(tmp_path: Path, capsys):
     handle_cli(parser.parse_args(["apply", "--all"]))
     assert "applied" in capsys.readouterr().out
     assert (root / "f.txt").read_text(encoding="utf-8") == "from ghost\n"
+
+
+def test_apply_refuses_writes_when_fd_safe_apis_are_missing(tmp_path: Path, monkeypatch):
+    """A4: without O_NOFOLLOW/dir_fd, refuse the write instead of a racy fallback."""
+    import ghost_run.apply as apply_mod
+
+    monkeypatch.setattr(apply_mod, "_FD_SAFE", False)
+    root = _project(tmp_path)
+    turn_on(root)
+    state = get_state()
+    (state.ghost_root / "f.txt").write_text("from ghost\n", encoding="utf-8")
+    (state.ghost_root / "src" / "g.txt").unlink()
+
+    actions = apply_paths(state, ["f.txt", "src/g.txt"])
+
+    assert (root / "f.txt").read_text(encoding="utf-8") == "original\n"
+    assert (root / "src" / "g.txt").exists()
+    refused = [a for a in actions if a.startswith("refused")]
+    assert len(refused) == 2
+    assert all("no O_NOFOLLOW/dir_fd on this platform" in a for a in refused)
+
+
+@needs_posix_links
+def test_refused_fallback_does_not_follow_a_parent_swap(tmp_path: Path, monkeypatch):
+    """A4: even if a parent is swapped after the path check, no FD-safe APIs means no write."""
+    import ghost_run.apply as apply_mod
+
+    monkeypatch.setattr(apply_mod, "_FD_SAFE", False)
+    root = _project(tmp_path)
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    turn_on(root)
+    state = get_state()
+    (state.ghost_root / "src" / "g.txt").write_text("from ghost\n", encoding="utf-8")
+
+    real_check = apply_mod._dest_problem
+
+    def check_then_swap(real_root, dest, *, writing):
+        verdict = real_check(real_root, dest, writing=writing)
+        if verdict is None and writing and dest.name == "g.txt":
+            (root / "src" / "g.txt").unlink()
+            (root / "src").rmdir()
+            (root / "src").symlink_to(outside_dir)
+        return verdict
+
+    monkeypatch.setattr(apply_mod, "_dest_problem", check_then_swap)
+    actions = apply_paths(state, ["src/g.txt"])
+
+    assert list(outside_dir.iterdir()) == [], "write landed in the outside directory"
+    assert any(a.startswith("refused src/g.txt") for a in actions)

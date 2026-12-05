@@ -8,7 +8,6 @@ import os
 import secrets
 import shutil
 import stat
-import tempfile
 from pathlib import Path
 from typing import List, Optional, Sequence
 
@@ -119,11 +118,10 @@ def _apply_one(
             if dest.exists():
                 shutil.rmtree(dest)
             shutil.copytree(src, dest)
-        elif _FD_SAFE:
-            _atomic_replace_nofollow(real_root, rel, src)
+        elif not _FD_SAFE:
+            raise _Refused("no O_NOFOLLOW/dir_fd on this platform")
         else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            _atomic_replace(src, dest)
+            _atomic_replace_nofollow(real_root, rel, src)
         return f"{kind} → applied {rel}"
     if kind == "deleted":
         if not tree_stays_inside(real_root, dest):
@@ -135,16 +133,17 @@ def _apply_one(
             return f"skipped {rel} (already absent on real)"
         if dest.is_dir() and not dest.is_symlink():
             shutil.rmtree(dest)
-        elif _FD_SAFE:
-            _unlink_nofollow(real_root, rel)
+        elif not _FD_SAFE:
+            raise _Refused("no O_NOFOLLOW/dir_fd on this platform")
         else:
-            dest.unlink()
+            _unlink_nofollow(real_root, rel)
         return f"deleted → removed {rel}"
     return f"skipped {rel} (unknown kind {kind})"
 
 
 # Descriptor-relative, no-follow writes need these. Linux and macOS have them;
-# Windows does not, and falls back to the path-based check (see README).
+# Windows does not, and file writes and deletes are refused rather than using a
+# racy path-based fallback (see README).
 _FD_SAFE = (
     hasattr(os, "O_NOFOLLOW")
     and hasattr(os, "O_DIRECTORY")
@@ -263,22 +262,6 @@ def _dest_problem(real_root: Path, dest: Path, *, writing: bool) -> Optional[str
     if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
         return "destination is hard-linked; refusing to write through it"
     return None
-
-
-def _atomic_replace(src: Path, dest: Path) -> None:
-    """Copy *src* over *dest* via a temp file and ``os.replace`` (new inode)."""
-    fd, tmp = tempfile.mkstemp(dir=str(dest.parent), prefix=".ghost-run-tmp-")
-    try:
-        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
-            shutil.copyfileobj(inp, out)
-            out.flush()
-            os.fsync(out.fileno())
-        shutil.copystat(src, tmp)
-        os.replace(tmp, dest)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
 
 
 def _clean_rel(rel: str) -> str:
