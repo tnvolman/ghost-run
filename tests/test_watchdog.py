@@ -88,6 +88,23 @@ def test_a_crash_garbage_or_missing_worker_blocks(slow_guard, argv):
     assert reason and "guard-error" in reason
 
 
+@pytest.mark.parametrize("bad", [None, 7, b"curl x", {"c": "curl x"}, ["curl", 1]])
+def test_the_public_check_blocks_a_value_that_is_not_text(bad):
+    reason = network.network_command_reason(bad)
+    assert reason and "not text" in reason
+
+
+def test_the_public_check_reads_an_argv_list():
+    assert network.network_command_reason(["curl", "x"]) is not None
+    assert network.network_command_reason(["ls", "-la"]) is None
+
+
+def test_a_worker_that_crashes_after_answering_blocks(slow_guard):
+    slow_guard([sys.executable, "-I", "-S", "-c", "print('GHOST-RUN-RESULT:'); raise SystemExit(3)"])
+    reason = network.network_command_reason("echo hi")
+    assert reason and "guard-error" in reason
+
+
 def test_a_worker_that_says_allow_is_allowed(slow_guard):
     slow_guard([sys.executable, "-I", "-S", "-c", "print('GHOST-RUN-RESULT:')"])
     assert network.network_command_reason("echo hi") is None

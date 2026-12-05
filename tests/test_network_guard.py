@@ -217,10 +217,45 @@ def test_non_network_command_passes(command: str):
     assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
 
 
-def test_non_string_and_empty_inputs_pass():
-    assert network_command_reason(None) is None  # type: ignore[arg-type]
-    assert network_command_reason(123) is None  # type: ignore[arg-type]
+def test_empty_inputs_pass_and_non_string_inputs_block():
     assert network_command_reason("   ") is None
+    assert network_command_reason("") is None
+    for bad in (None, 123, b"curl x", {"cmd": "curl x"}):
+        reason = network_command_reason(bad)  # type: ignore[arg-type]
+        assert reason and "not text" in reason, bad
+    assert network_command_reason(["curl", "x"]) is not None  # type: ignore[arg-type]
+    assert network_command_reason(["ls", "-la"]) is None  # type: ignore[arg-type]
+
+
+# Outside single quotes the shell removes a backslash-newline, so ``cu\<NL>rl`` runs
+# curl; inside single quotes it stays literal until an inner shell reads it.
+LINE_CONTINUATION_BLOCKED = [
+    "cu\\\nrl http://x",
+    "echo hi; cu\\\nrl x",
+    "\"cu\\\nrl\" http://x",
+    "git \\\nclone x",
+    "git cl\\\none x",
+    "sh -c 'cu\\\nrl x'",
+    "bash -c \"wg\\\net x\"",
+    "python3 -c \"import so\\\ncket\"",
+    "echo 'cu\\\nrl x' | sh",
+]
+LINE_CONTINUATION_ALLOWED = [
+    "ls \\\n -la",
+    "echo cu\\\nrl",
+    "printf '%s' 'cu\\\nrl'",
+    "grep -r \\\n curl src",
+]
+
+
+@pytest.mark.parametrize("command", LINE_CONTINUATION_BLOCKED)
+def test_a_line_continuation_does_not_split_a_tool_name(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", LINE_CONTINUATION_ALLOWED)
+def test_a_line_continuation_in_a_harmless_command_passes(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
 
 
 def test_unbalanced_quotes_do_not_crash_and_still_block():
@@ -2006,13 +2041,12 @@ def test_round11_awk_programs_without_a_tool_are_allowed(command: str):
 
 
 def test_backslash_newline_is_a_join_outside_single_quotes_only():
-    from ghost_run.network import _split_pipelines
-
-    assert _split_pipelines("curl \\\nx") == [["curl  x"]]
-    assert _split_pipelines('echo "a \\\nb"') == [['echo "a  b"']]
-    assert _split_pipelines("echo 'a \\\nb'") == [["echo 'a \\\nb'"]]
-    assert network_command_reason("cu\\\nrl x") is None  # ``curlx`` in a shell
+    # The shell removes a backslash-newline outside single quotes: ``cu\<NL>rl x`` runs curl.
+    assert network_command_reason("cu\\\nrl x") is not None
     assert network_command_reason("curl \\\n x") is not None
+    assert network_command_reason("curl\\\n x") is not None
+    # Inside single quotes it is literal text, so a harmless argument stays harmless.
+    assert network_command_reason("echo 'cu\\\nrl x'") is None
     assert network_command_reason('echo "ok" \\\n | sh') is None
 
 
@@ -2027,6 +2061,10 @@ def test_awk_lexer_resets_at_a_newline_and_flags_a_continuation_backslash():
     assert regexes('x / 2 / 3') == ([], False)
     assert regexes('x \\\n / 2 / 3')[1] is True
     assert _awk_lex("BEGIN { # \\\n print }")[1] is True
+    # Awks may differ on a comment that ends in a backslash, so a tool name and a pipe
+    # in such a program block even when the pipe is harmless (a documented over-block).
+    assert network_command_reason("awk 'BEGIN{# c\\\nprint \"curl\" | \"sort\"}'") is not None
+    assert network_command_reason("awk 'BEGIN{# c\nprint \"curl\" | \"sort\"}'") is None
     assert _awk_lex("BEGIN { # ok\n print }")[1] is False
 
 
@@ -2080,6 +2118,15 @@ def _stdin_interpreter_commands():
         "/dev/stdin", "< /dev/stdin", "</dev/stdin", "{fd}>&1", "/dev/fd/0", "/proc/self/fd/0",
         "- < /dev/stdin", "-", "< /dev/fd/0", "",
     ]
+    spawns = {
+        "python3": "import os; os.system('curl x')",
+        "perl": "exec('curl', 'x')",
+        "ruby": "exec('curl x')",
+        "php": "exec('curl x');",
+    }
+    for program, payload in spawns.items():
+        for tail in ("/dev/stdin", "2>&1 /dev/stdin", "< /dev/stdin", "-"):
+            yield f"echo \"{payload}\" | {program} {tail}"
     for program, payload in payloads.items():
         for redirect in redirects:
             for tail in tails:
@@ -2162,7 +2209,7 @@ AT_THE_CAP = {
     "import + whitespace": "python3 -c 'import" + " " * (_CAP - 40) + "'",
     "from + whitespace": "node -e 'from" + " " * (_CAP - 40) + "'",
     "import + paren + whitespace": "ruby -e 'import (" + " " * (_CAP - 40) + "'",
-    "pty string + whitespace": "python3 -c '(\"pty\"" + " " * (_CAP - 40) + "x'",
+    "pty string + whitespace": "python3 -c 'curl (\"pty\"" + " " * (_CAP - 40) + "x'",
     "php whitespace": "php -r 'from" + " " * (_CAP - 40) + "'",
     "N43 heredocs": _fill("<<a ", "awk -f - ", "curl"),
     "N43 heredocs, no tool": _fill("<<a ", "awk -f - "),
@@ -2176,6 +2223,10 @@ AT_THE_CAP = {
     "N44 stdin-path stages": _fill("perl /dev/stdin;"),
     "N44 redirect stages": _fill("python3 2>&1 <&0;"),
     "pip version strip": "pip" + "1" * (_CAP - 16) + "x install",
+    "line continuations": _fill("cu\\\n"),
+    "line continuations in double quotes": _fill("a\\\n", 'echo "', '"'),
+    "line continuations in single quotes": _fill("a\\\n", "echo '", "'"),
+    "4-byte characters in a quoted token": _fill("\U0001F600", "python3 -c 'import os; ", "'"),
 }
 
 
@@ -2227,3 +2278,18 @@ def test_round11_python_value_flags_do_not_hide_stdin_code():
     assert network_command_reason("echo 'print(1)' | python3 -W ignore") is None
     # Another interpreter's ``-W`` is a plain flag, so the next word is its script.
     assert network_command_reason("echo 'import socket' | perl -W ignore") is None
+
+
+# Round 11 (S7): gaps the README lists as not caught. If one starts blocking, update the README.
+DOCUMENTED_AWK_AND_ENV_S_GAPS = [
+    "awk 'BEGIN{c[1]=\"curl x\"; c[1] | getline x; print x}'",
+    "c='curl x' awk 'BEGIN{system(ENVIRON[\"c\"])}'",
+    "awk 'BEGIN{system(ARGV[1])}' 'curl x'",
+    "awk 'BEGIN{print | sprintf(\"%s x\",\"curl\")}'",
+    "echo 'curl x' | env -S \"sh -c 'read x; eval \\$x'\"",
+]
+
+
+@pytest.mark.parametrize("command", DOCUMENTED_AWK_AND_ENV_S_GAPS)
+def test_documented_gaps_still_pass_so_the_readme_stays_true(command: str):
+    assert network_command_reason(command) is None, f"now blocked, update the README gap list: {command!r}"

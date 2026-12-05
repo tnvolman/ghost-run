@@ -332,9 +332,9 @@ def _split_pipelines(command: str) -> List[List[str]]:
             if c == "'":
                 quote = ""
         elif quote == '"':
-            # A backslash-newline joins lines here, but stays literal in '...'.
+            # A backslash-newline is removed here (``"cu\<NL>rl"`` is ``"curl"``),
+            # but stays literal in '...'.
             if c == "\\" and i + 1 < n and command[i + 1] == "\n":
-                buf.append(" ")
                 i += 1
             elif c == "\\" and i + 1 < n:
                 buf.append(c)
@@ -345,8 +345,7 @@ def _split_pipelines(command: str) -> List[List[str]]:
                 if c == '"':
                     quote = ""
         elif c == "\\" and i + 1 < n and command[i + 1] == "\n":
-            buf.append(" ")
-            i += 1
+            i += 1  # a line continuation is removed, not a space: ``cu\<NL>rl`` is ``curl``
         elif c == "\\" and i + 1 < n:
             buf.append(c)
             i += 1
@@ -1260,9 +1259,7 @@ _AWK_STR_BODY = re.compile(r'[^"\\\n]*')
 _AWK_RE_BODY = re.compile(r"[^/\\\n\[]*")
 _AWK_BRACKET_BODY = re.compile(r"[^\]\\\n]*")
 # After these words a ``/`` starts a regex; after any other word it divides.
-_AWK_REGEX_AFTER = frozenset(
-    {"print", "printf", "return", "else", "do", "case", "in", "if", "while", "for"}
-)
+_AWK_REGEX_AFTER = frozenset({"print", "printf", "return", "else", "do", "case"})
 _AWK_CONTROL = frozenset({"if", "while", "for"})
 _SLASH_DIVIDES, _SLASH_REGEX, _SLASH_UNSURE = range(3)
 
@@ -1296,9 +1293,9 @@ def _awk_lex(script: str):
             i = end
             continue
         if c == "#":
+            # A comment ends at the newline. If it ends in a backslash (awks differ
+            # on that), the newline branch above sees the backslash and flags it.
             j = script.find("\n", i)
-            if 0 < j and script[j - 1] == "\\":
-                uncertain = True  # awks differ on a comment that ends in a backslash
             i = n if j < 0 else j
             continue
         start = i
@@ -1565,10 +1562,8 @@ def _check_awk(
         for idx, tok in enumerate(args):
             if tok == "<<<" and idx + 1 < len(args):
                 scripts.append(args[idx + 1])
-            elif tok.startswith("<<<"):
-                scripts.append(tok[3:])
             elif tok.startswith("<<"):
-                heredoc = True
+                heredoc = True  # ``<<EOF``, and the attached ``<<<'text'`` too
         if heredoc and full:
             scripts.append(full)  # once, however many ``<<`` the command has
     cmd_vars = set()
@@ -1848,7 +1843,9 @@ def _reason_for(command: str, hit: str) -> Optional[str]:
 
 def _command_reason_in_process(command: str) -> Optional[str]:
     """The analysis alone, with no watchdog. For tests and the worker's own use."""
-    if not command or not isinstance(command, str):
+    if not isinstance(command, str):
+        return terminal_command_reason(command)
+    if not command:
         return None
     try:
         hit = network_text_match(command)
@@ -1864,9 +1861,13 @@ def network_command_reason(command: str) -> Optional[str]:
     runs in a worker process under a wall-clock budget (``_WATCHDOG_SECONDS``);
     a command that is too long, or whose analysis times out or errors, is
     blocked. Best-effort: see the module docstring. A ``None`` result does not
-    mean the command cannot reach the network.
+    mean the command cannot reach the network. A value that is not a string
+    is not skipped: it goes through ``terminal_command_reason`` (an argv list
+    is checked, anything else is blocked).
     """
-    if not command or not isinstance(command, str):
+    if not isinstance(command, str):
+        return terminal_command_reason(command)
+    if not command:
         return None
     if len(command) > _MAX_COMMAND_CHARS:
         return _reason_for(command, "command-too-long")
@@ -1883,7 +1884,7 @@ def terminal_command_reason(command: object) -> Optional[str]:
     if isinstance(command, str):
         return network_command_reason(command)
     if isinstance(command, (list, tuple)) and all(isinstance(a, str) for a in command):
-        return network_command_reason(shlex.join(command)) if command else None
+        return network_command_reason(shlex.join(command))
     return (
         "ghost-run: blocked a terminal command that is not text "
         f"(got {type(command).__name__}) while Ghost Mode is on"
