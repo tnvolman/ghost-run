@@ -2077,7 +2077,7 @@ GAWK_AND_MAWK_GAPS = [
     "awk 'BEGIN{system(ARGV[1])}' 'curl x'",
     "awk 'BEGIN{ARGV[1] | getline x}' 'curl x'",
     "awk 'BEGIN{print 1 | ARGV[1]}' 'curl x'",
-    "awk 'BEGIN{print 1 | sprintf(\"%s x\", \"curl\")}'",
+    "awk 'BEGIN{print 1 | sprintf(\"%s x\", \"cu\" \"rl\")}'",
     "echo 'curl x' | env -S \"sh -c 'read x; eval \\$x'\"",
 ]
 
@@ -2227,6 +2227,11 @@ AT_THE_CAP = {
     "line continuations in double quotes": _fill("a\\\n", 'echo "', '"'),
     "line continuations in single quotes": _fill("a\\\n", "echo '", "'"),
     "4-byte characters in a quoted token": _fill("\U0001F600", "python3 -c 'import os; ", "'"),
+    # Governor: copying the argument list per short flag made these quadratic (0.08 s to 2.2 s and more).
+    "node short-flag flood": _fill("-w ", "node "),
+    "python3 short-flag flood": _fill("-u ", "python3 "),
+    "perl clustered-flag flood": _fill("-ab ", "perl "),
+    "node operand flood": _fill("x ", "node "),
 }
 
 
@@ -2285,7 +2290,7 @@ DOCUMENTED_AWK_AND_ENV_S_GAPS = [
     "awk 'BEGIN{c[1]=\"curl x\"; c[1] | getline x; print x}'",
     "c='curl x' awk 'BEGIN{system(ENVIRON[\"c\"])}'",
     "awk 'BEGIN{system(ARGV[1])}' 'curl x'",
-    "awk 'BEGIN{print | sprintf(\"%s x\",\"curl\")}'",
+    "awk 'BEGIN{print | sprintf(\"%s x\",\"cu\" \"rl\")}'",
     "echo 'curl x' | env -S \"sh -c 'read x; eval \\$x'\"",
 ]
 
@@ -2293,3 +2298,79 @@ DOCUMENTED_AWK_AND_ENV_S_GAPS = [
 @pytest.mark.parametrize("command", DOCUMENTED_AWK_AND_ENV_S_GAPS)
 def test_documented_gaps_still_pass_so_the_readme_stays_true(command: str):
     assert network_command_reason(command) is None, f"now blocked, update the README gap list: {command!r}"
+
+
+# Governor on a2455a0: a backslash-newline inside a single-quoted program is joined by
+# python, node and awk string literals, and by a shell reading printf output, so it ran curl.
+_NL = "\\\n"
+GOVERNOR_R11_BLOCKED = [
+    "python3 -c 'import os;os.system(\"cu" + _NL + "rl x\")'",
+    "python3 -c 'import os;os.system(\"\"\"cu" + _NL + "rl x\"\"\")'",
+    "node -e 'require(\"child_process\").execSync(\"cu" + _NL + "rl x\")'",
+    "awk 'BEGIN{system(\"cu" + _NL + "rl x\")}'",
+    "awk 'BEGIN{print \"\" | \"cu" + _NL + "rl x\"}'",
+    "awk 'BEGIN{\"cu" + _NL + "rl x\" | getline v; print v}'",
+    "echo 'import os;os.system(\"cu" + _NL + "rl x\")' | python3",
+    # printf writes its escapes: a newline ends the comment, ``\\`` then ``\n`` is a continuation.
+    "printf '%s\\n' '#' '{print | \"curl x\"}' | awk -f -",
+    "printf '#\\n{print | \"curl x\"}' | awk -f - f",
+    "printf 'cu\\\\\\nrl x' | sh",
+    "printf '\\x63url x' | sh",
+    "printf '\\143url x' | bash",
+]
+GOVERNOR_R11_ALLOWED = [
+    "python3 -c 'print(\"a" + _NL + "b\")'",
+    "awk 'BEGIN{print \"a" + _NL + "b\"}'",
+    "printf 'a\\nb\\n' | sh",
+    "printf '#\\n{print}' | awk -f - f",
+]
+
+
+@pytest.mark.parametrize("command", GOVERNOR_R11_BLOCKED)
+def test_round11_continuations_and_printf_escapes_do_not_hide_a_tool(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", GOVERNOR_R11_ALLOWED)
+def test_round11_harmless_continuations_and_escapes_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+def test_a_long_from_import_list_still_finds_the_spawn():
+    # Governor: a 4 KB cap on the import tail is not equivalent; the name after it was missed.
+    names = "PIPE, " * 700
+    command = "python3 -c 'from subprocess import " + names + "run; run([\"curl\", \"x\"])'"
+    assert len(command) > 4096
+    assert network_command_reason(command) is not None
+
+
+def test_decoding_producer_escapes_does_not_push_a_long_harmless_pipe_over_the_cap():
+    for command in (
+        _fill("\\n", "printf '", "' | sh"),
+        _fill("'a\\n' ", "printf ", "| sh"),
+        _fill("\\n", "printf '", "' | awk -f -"),
+    ):
+        assert not network.network_text_match(command), command[:30]
+
+
+SPRINTF_BLOCKED = [
+    "awk 'BEGIN{print | sprintf(\"%s x\",\"curl\")}'",
+    "awk 'BEGIN{sprintf(\"curl %s\",\"x\") | getline v}'",
+    "awk 'BEGIN{c = sprintf(\"%s x\",\"curl\"); print | c}'",
+    "awk 'BEGIN{system(sprintf(\"curl %s\",\"x\"))}'",
+]
+SPRINTF_ALLOWED = [
+    "awk '{printf \"%s\\n\", sprintf(\"%d\", $1)}' f",
+    "awk 'BEGIN{x = sprintf(\"%s\", \"a\"); print x | \"sort\"}'",
+    "awk 'BEGIN{x = sprintf(\"curl %s\", \"x\"); print x}'",
+]
+
+
+@pytest.mark.parametrize("command", SPRINTF_BLOCKED)
+def test_an_awk_command_built_with_sprintf_blocks_when_a_tool_is_named(command: str):
+    assert network_command_reason(command) is not None, command
+
+
+@pytest.mark.parametrize("command", SPRINTF_ALLOWED)
+def test_sprintf_without_a_tool_passes(command: str):
+    assert network_command_reason(command) is None, command

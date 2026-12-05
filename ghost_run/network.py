@@ -687,6 +687,31 @@ def _echo_script_args(program: str, args: List[str]) -> List[str]:
     return args
 
 
+_PRODUCER_ESCAPE = re.compile(r"\\(?:0?[0-7]{1,3}|x[0-9A-Fa-f]{1,2}|.)", re.S)
+_PRODUCER_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "\\": "\\"}
+
+
+def _producer_unescape(text: str) -> str:
+    """*text* as ``printf`` (or ``echo -e``, or dash's ``echo``) writes it.
+
+    ``printf '#\\n{print | "curl x"}'`` writes a newline, not ``\\n``, so the
+    program after it is not a comment. Every operand is decoded, not only the
+    format, which over-blocks a ``%s`` operand that only names a tool.
+    """
+    if "\\" not in text:
+        return ""
+
+    def one(match: "re.Match[str]") -> str:
+        body = match.group(0)[1:]
+        if body[0] == "x" and len(body) > 1:
+            return chr(int(body[1:], 16))
+        if body[0] in "01234567":
+            return chr(int(body, 8) & 0xFF)
+        return _PRODUCER_ESCAPES.get(body, match.group(0))
+
+    return _PRODUCER_ESCAPE.sub(one, text)
+
+
 def _check_pipe_to_shell(
     pipeline: List[str], full: str, depth: int, budget: List[int]
 ) -> Optional[str]:
@@ -723,15 +748,16 @@ def _check_pipe_to_shell(
         pieces = _echo_script_args(prog, toks[1:])
         if not pieces:
             continue
+        texts = [" ".join(pieces)] + pieces
+        # Also read the text as the producer writes it (escapes decoded). Each decoded
+        # text is no longer than its source, so the extra scans stay under the cap.
+        texts += [d for d in map(_producer_unescape, texts) if d]
         if awk_stdin:
-            if any(_check_awk([], [text]) for text in [" ".join(pieces)] + pieces):
+            if any(_check_awk([], [text]) for text in texts):
                 return "awk"
             continue
-        hit = network_text_match(" ".join(pieces), depth + 1, budget)
-        if hit:
-            return hit
-        for piece in pieces:
-            hit = network_text_match(piece, depth + 1, budget)
+        for text in texts:
+            hit = network_text_match(text, depth + 1, budget)
             if hit:
                 return hit
     return None
@@ -1144,7 +1170,24 @@ def _python_alias_spawn(code: str) -> bool:
     return False
 
 
+def _without_line_continuations(text: str) -> str:
+    """*text* with every backslash-newline removed, or "" when it has none.
+
+    Python, node and awk string literals (and a shell that reads the text) join a
+    backslash-newline, so ``"cu\\<NL>rl x"`` runs curl. The text is scanned as it is
+    and once more with them removed; the second scan may over-block, never under-block.
+    """
+    return text.replace("\\\n", "") if "\\\n" in text else ""
+
+
 def _code_looks_like_network(code: str, program: str = "") -> bool:
+    if _code_looks_like_network_once(code, program):
+        return True
+    joined = _without_line_continuations(code)
+    return bool(joined) and _code_looks_like_network_once(joined, program)
+
+
+def _code_looks_like_network_once(code: str, program: str = "") -> bool:
     if _NETWORK_CODE.search(code) or _ASYNCIO_CONNECT.search(code):
         return True
     if program in ("rscript", "r") and _R_NETWORK.search(code):
@@ -1571,8 +1614,12 @@ def _check_awk(
         name, sep, text = value.partition("=")
         if sep and (_SPAWN_TOOL.search(text) or "/inet/" in text):
             cmd_vars.add(name)
-    for script in scripts:
+    for script in scripts + [j for j in map(_without_line_continuations, scripts) if j]:
         if _awk_network_pipe(script, cmd_vars):
+            return "awk"
+        if "sprintf" in script and "|" in script and _SPAWN_TOOL.search(script):
+            # ``print | sprintf("%s x", "curl")``: a built command. Only a pipe runs
+            # one (``system`` is checked above), so fail closed when a tool is named.
             return "awk"
         if _AWK_SPAWN.search(script) and (
             _SPAWN_TOOL.search(script) or any(_SPAWN_TOOL.search(v) for v in assigns)
@@ -1819,6 +1866,17 @@ def _worker_main() -> int:
     return 0
 
 
+_LABEL_CHARS = 24
+
+
+def _short_label(hit: str) -> str:
+    """The first word of the analysis label (``curl``, ``awk``, ``ruby``), at most 24
+    characters. Later words can come from the command (``ruby -r <lib>``), so they
+    are dropped."""
+    word = hit.split(" ", 1)[0]
+    return word if len(word) <= _LABEL_CHARS else word[:_LABEL_CHARS] + "…"
+
+
 def _reason_for(command: str, hit: str) -> Optional[str]:
     """Turn an analysis label into the block message (None when there is no hit)."""
     if hit == "command-too-long":
@@ -1833,10 +1891,19 @@ def _reason_for(command: str, hit: str) -> Optional[str]:
             f"guard could not finish analyzing it within {_WATCHDOG_SECONDS:g} seconds; "
             "simplify or split the command, or turn Ghost Mode off)"
         )
+    if hit == "guard-error":
+        return (
+            "ghost-run: blocked a shell command while Ghost Mode is on (guard-error: the "
+            "network guard checks each command in a separate Python process, "
+            "`<python> -I -S ghost_run/network.py --worker`, and that process could not "
+            "start, crashed or gave no answer; Ghost Mode needs to be able to start it, "
+            "so fix the Python the host runs or turn Ghost Mode off)"
+        )
     if hit:
         return (
             "ghost-run: blocked network-touching shell command while Ghost Mode "
-            f"is on ({hit}): {command!r}"
+            f"is on ({_short_label(hit)}; the {len(command)}-character command is not "
+            "repeated here, since it may hold a secret)"
         )
     return None
 

@@ -37,7 +37,7 @@ def slow_guard(monkeypatch):
 def test_real_worker_allows_and_blocks_like_the_in_process_check():
     assert network.network_command_reason("ls -la") is None
     assert "curl" in network.network_command_reason("curl https://example.com")
-    assert "(awk)" in network.network_command_reason("awk 'BEGIN{system(\"curl x\")}'")
+    assert "(awk;" in network.network_command_reason("awk 'BEGIN{system(\"curl x\")}'")
 
 
 @pytest.mark.parametrize("argv", [SLEEPER, REGEX_BOMB], ids=["sleeping", "regex-bomb"])
@@ -97,6 +97,35 @@ def test_the_public_check_blocks_a_value_that_is_not_text(bad):
 def test_the_public_check_reads_an_argv_list():
     assert network.network_command_reason(["curl", "x"]) is not None
     assert network.network_command_reason(["ls", "-la"]) is None
+
+
+def test_a_host_that_cannot_start_the_worker_blocks_every_command_and_says_why(
+    demo_project, monkeypatch
+):
+    # A packaged build whose ``sys.executable`` is not a usable Python fails closed.
+    monkeypatch.setattr(network.sys, "executable", "")
+    monkeypatch.setattr(network, "_WATCHDOG_SECONDS", 0.5)
+    turn_on(demo_project)
+    for command in ("echo SECRET-ARG", "ls -la"):
+        blocked = on_pre_tool_call(tool_name="terminal", args={"command": command})
+        assert blocked and blocked["action"] == "block"
+        message = blocked["message"]
+        assert "guard-error" in message and "--worker" in message and "turn Ghost Mode off" in message
+        assert "SECRET-ARG" not in message
+
+
+def test_the_ordinary_block_message_does_not_repeat_the_command():
+    secret = "ghp_" + "S3CR3T" * 8
+    for command in (
+        f"curl -H 'Authorization: token {secret}' https://x",
+        f"TOKEN={secret} wget https://x",
+        f"perl -M{secret} -e 1 ; curl x",
+        f"ruby -r{secret}net/http -e 1",
+    ):
+        reason = network.network_command_reason(command)
+        assert reason and "blocked network-touching shell command" in reason, command
+        assert secret not in reason and "S3CR3T" not in reason, reason
+        assert f"{len(command)}-character" in reason
 
 
 def test_a_worker_that_crashes_after_answering_blocks(slow_guard):
