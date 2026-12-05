@@ -207,7 +207,12 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "-f FILE",
         "importlib.import_module",
         "131,072 characters",
-        "0.3 seconds",
+        "0.79 s through the watchdog",
+        "array element",
+        "ENVIRON",
+        "ARGV",
+        "sprintf",
+        "read x; eval $x",
         "cat <<< 'curl x' | sh",
         "gdb --args",
         "from sh import curl",
@@ -221,7 +226,9 @@ def test_readme_and_plugin_yaml_state_the_same_cap_and_measured_worst_case():
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
     for text in (readme, plugin):
         assert "131,072 characters" in text and "blocked with a message instead of analyzed" in text
-        assert "0.3 seconds" in text and "84 shapes" in text
+        assert "0.79 s through the watchdog" in text and "296 shapes" in text
+        assert "kills that process after 2 seconds" in text
+        assert "0.3 seconds" not in text and "84 shapes" not in text
         assert "Every path is linear" not in text
         assert "2.8 seconds" not in text
         assert "the worst took 2.8" not in text
@@ -232,3 +239,12 @@ def test_documented_cap_matches_the_code():
     from ghost_run import network
 
     assert network._MAX_COMMAND_CHARS == 131072
+
+
+def test_readme_names_the_awk_and_env_s_gaps_left_open():
+    """Round 11 (S7): the gaps the guard does not catch are listed, not hidden."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for needle in ("array element", 'ENVIRON["c"]', "ARGV[1]", "`sprintf`", "read x; eval"):
+        assert needle in readme, f"README does not mention {needle!r}"
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "Documented, not fixed" in changelog and "ENVIRON" in changelog
