@@ -144,10 +144,19 @@ _NETWORK_CODE = re.compile(
     r"invoke-webrequest|invoke-restmethod|webclient)"
 )
 # Inline interpreter code that spawns a network tool, or opens a connection.
-_SPAWN_NET = re.compile(
+# Two independent searches: a spawn API anywhere in the snippet, and a
+# network tool name anywhere in the same snippet. There is no distance window.
+_SPAWN_CALL = re.compile(
     r"(?i)(?:os\.(?:system|popen|execv[pe]?|spawn[a-z]*)|subprocess\.\w+|child_process\b)"
-    r".{0,240}?\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b"
-    r"|asyncio\.open_connection"
+)
+_SPAWN_TOOL = re.compile(
+    r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b"
+)
+_ASYNCIO_CONNECT = re.compile(r"(?i)asyncio\.open_connection")
+# perl -e: system/exec, qx//, backticks, and open-pipe (open … | or -|/|-).
+_PERL_SPAWN = re.compile(
+    r"(?ix)(?:\bsystem\s*\(|\bexec\s*\(|\bqx\b|`"
+    r"|\bopen\b[^;]{0,240}?(?:\|-|-\||(?<!\$)\|))"
 )
 _DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")
 _COMMAND_SUBST = re.compile(r"\$\(|`|[<>]\(")
@@ -429,6 +438,37 @@ def _check_find_exec(
     return None
 
 
+def _shell_c_command(args: List[str]) -> Optional[str]:
+    """Return the ``-c`` command string, or None if this is not a ``-c`` invocation.
+
+    Bash and sh allow other options (or ``--``) between a ``c``-cluster flag
+    and the command word, e.g. ``bash -c -x 'curl x'`` or ``sh -c -- 'wget x'``.
+    ``--`` means the next word is the command, even if it looks like an option.
+    """
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            return None
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            j = i + 1
+            while j < n:
+                nxt = args[j]
+                if nxt == "--":
+                    return args[j + 1] if j + 1 < n else None
+                if nxt.startswith("-") and nxt != "-":
+                    j += 1
+                    continue
+                return nxt
+            return None
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return None
+    return None
+
+
 def _check_tokens(
     tokens: List[str], full: str, depth: int, budget: List[int]
 ) -> Optional[str]:
@@ -471,11 +511,9 @@ def _check_tokens(
         return network_text_match(" ".join(args), depth + 1, budget)
 
     if program in _SHELLS:
-        for idx, tok in enumerate(args):
-            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
-                if idx + 1 < len(args):
-                    return network_text_match(args[idx + 1], depth + 1, budget)
-                break
+        command = _shell_c_command(args)
+        if command is not None:
+            return network_text_match(command, depth + 1, budget)
         return None
 
     if program == "find":
@@ -502,8 +540,14 @@ _PERL_MODULE_FLAG = re.compile(r"^-[Mm](.+)$")
 _RUBY_REQUIRE_FLAG = re.compile(r"^-r(.+)$")
 
 
-def _code_looks_like_network(code: str) -> bool:
-    return bool(_NETWORK_CODE.search(code) or _SPAWN_NET.search(code))
+def _code_looks_like_network(code: str, program: str = "") -> bool:
+    if _NETWORK_CODE.search(code) or _ASYNCIO_CONNECT.search(code):
+        return True
+    if _SPAWN_CALL.search(code) and _SPAWN_TOOL.search(code):
+        return True
+    if program.startswith("perl") and _PERL_SPAWN.search(code) and _SPAWN_TOOL.search(code):
+        return True
+    return False
 
 
 def _first_python_command(args: List[str]):
@@ -558,10 +602,10 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
             return None
         if first is not None and first[0] == "c":
             code = first[1]
-            return f"{program} -c" if _code_looks_like_network(code) else None
+            return f"{program} -c" if _code_looks_like_network(code, program) else None
     if program == "deno" and args[:1] == ["eval"]:
         code = " ".join(args[1:])
-        return program if _code_looks_like_network(code) else None
+        return program if _code_looks_like_network(code, program) else None
     if program == "perl":
         for idx, tok in enumerate(args):
             lib = ""
@@ -587,14 +631,14 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
     for idx, tok in enumerate(args):
         if tok in _INLINE_FLAGS and idx + 1 < len(args):
             code = " ".join(args[idx + 1 :])
-            return f"{program} {tok}" if _code_looks_like_network(code) else None
+            return f"{program} {tok}" if _code_looks_like_network(code, program) else None
     positional = [
         t for t in args
         if (not t.startswith("-") or t == "-") and not re.match(r"^[0-9]*[<>]", t)
     ]
     if not positional or positional == ["-"]:
         # Code arrives on stdin (pipe or heredoc): look at the whole command.
-        if _code_looks_like_network(full):
+        if _code_looks_like_network(full, program):
             return f"{program} (stdin)"
     return None
 

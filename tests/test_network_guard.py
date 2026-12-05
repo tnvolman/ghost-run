@@ -447,3 +447,54 @@ def test_non_network_tool_names_pass(tool_name: str):
     from ghost_run.network import is_network_tool
 
     assert is_network_tool(tool_name) is False
+
+
+# --- Round 4 (Sentinel N9/N10, ENG N9 spawn window) ---
+
+ROUND4_BLOCKED = [
+    # N9: options or -- between shell -c and the command word
+    "bash -c -x 'curl x'",
+    "bash -c -- 'curl x'",
+    "sh -c -- 'wget x'",
+    "bash -xc 'curl x'",
+    "bash -c -e -- 'curl x'",
+    "bash -c -i 'curl x'",
+    # N10: perl inline system/exec/backticks/qx/open-pipe
+    "perl -e 'system(\"curl http://x\")'",
+    "perl -e 'exec(\"wget x\")'",
+    "perl -e '`curl x`'",
+    "perl -e 'qx(curl x)'",
+    "perl -e 'open(F, \"curl x |\")'",
+    "perl -e 'open F, \"| wget x\"'",
+    # ENG N9: spawn and tool name far apart in the same snippet
+    "python3 -c 'import os; os.system(" + (" " * 300) + "\"curl x\")'",
+]
+
+ROUND4_ALLOWED = [
+    "bash -c 'echo hi'",
+    "bash -c -x 'ls'",
+    "bash -c -- 'echo hi'",
+    "git status",
+    "git commit -m 'fix curl; wget'",
+    "npm test",
+    "pip list",
+    "pytest -q",
+    "python3 -c 'print(1)'",
+    "python3 -c 'import subprocess; subprocess.run([\"ls\"])'",
+    "find . -exec grep foo {} ;",
+    "echo curl",
+    "echo ls | sh",
+    "echo hi | cat",
+    "perl -e 'print 1'",
+    "perl -e 'system(\"ls\")'",
+]
+
+
+@pytest.mark.parametrize("command", ROUND4_BLOCKED)
+def test_round4_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND4_ALLOWED)
+def test_round4_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
