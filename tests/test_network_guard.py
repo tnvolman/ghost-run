@@ -851,3 +851,259 @@ def test_round7_review_commands_are_blocked(command: str):
 @pytest.mark.parametrize("command", ROUND7_ALLOWED)
 def test_round7_safe_commands_still_pass(command: str):
     assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# --- Round 8 (lone dash, awk flags, aliased imports, su/script operands, scaling) ---
+
+ROUND8_BLOCKED = [
+    # N20: ``-`` ends the options and the shell reads stdin
+    "echo 'curl x' | bash -",
+    "echo 'curl x' | sh -",
+    "echo 'curl x' | bash -e -",
+    "echo 'curl x' | bash -ex -",
+    "echo 'curl x' | bash -euo pipefail -",
+    "echo 'curl x' | sudo bash -",
+    "echo 'curl x' | env bash -",
+    # N20 extras: su and sudo -s/-i with no command read the script from stdin
+    "echo 'curl x' | su",
+    "echo 'curl x' | su root",
+    "echo 'curl x' | su -s /bin/bash",
+    "echo 'curl x' | sudo -s",
+    "echo 'curl x' | sudo -i",
+    "echo 'curl x' | sudo --shell",
+    "echo 'curl x' | sudo -u root -s",
+    # N21: awk flags that take a value
+    "awk -v a=1 'BEGIN{system(\"curl x\")}'",
+    "awk -v a=1 -v b=2 'BEGIN{system(\"curl x\")}'",
+    "gawk -v a=1 'BEGIN{system(\"curl x\")}'",
+    "awk -va=1 'BEGIN{system(\"curl x\")}'",
+    "awk -F : 'BEGIN{system(\"curl x\")}'",
+    "awk -F: 'BEGIN{system(\"curl x\")}'",
+    "awk -F, -v OFS=, 'BEGIN{system(\"curl x\")}'",
+    "awk -W posix 'BEGIN{system(\"curl x\")}'",
+    "awk -i inplace 'BEGIN{system(\"curl x\")}'",
+    "gawk -l xml 'BEGIN{system(\"curl x\")}'",
+    "awk --assign a=1 'BEGIN{system(\"curl x\")}'",
+    "awk --field-separator : 'BEGIN{system(\"curl x\")}'",
+    "awk -f prog.awk -e 'BEGIN{system(\"curl x\")}'",
+    "awk -E prog.awk -e 'BEGIN{system(\"curl x\")}'",
+    "awk -f prog.awk 'BEGIN{system(\"curl x\")}'",
+    "awk --file prog.awk --source 'BEGIN{system(\"curl x\")}'",
+    "awk --include inc.awk --source 'BEGIN{system(\"curl x\")}'",
+    "gawk --load xml --source 'BEGIN{system(\"curl x\")}'",
+    "awk --exec prog.awk --source 'BEGIN{system(\"curl x\")}'",
+    "awk --field-separator=: 'BEGIN{system(\"curl x\")}'",
+    "awk --assign=a=1 'BEGIN{system(\"curl x\")}'",
+    "awk -e 'BEGIN{system(\"curl x\")}'",
+    "awk --source 'BEGIN{system(\"curl x\")}'",
+    "awk --source='BEGIN{system(\"curl x\")}'",
+    "awk -- 'BEGIN{system(\"curl x\")}'",
+    "awk -v c=curl 'BEGIN{system(c \" x\")}'",
+    # N21 extras: output pipe and getline from a command
+    "awk '{print | \"curl x\"}'",
+    "awk -F: '{print|\"curl x\"}'",
+    "awk 'BEGIN{\"curl x\" | getline}'",
+    "gawk 'BEGIN{\"curl x\" |& getline x}'",
+    # fish -C runs a command, and hides -c from the walk
+    "fish -C x -c 'curl x'",
+    "fish -C 'curl x'",
+    "fish --init-command 'curl x'",
+    "fish --init-command='curl x'",
+    "fish -C'curl x'",
+    # N23: -c after the user or file operand
+    "su root -c 'curl x'",
+    "su - root -c 'curl x'",
+    "su -l root -c 'curl x'",
+    "su user -s /bin/sh -c 'curl x'",
+    "su root -lc 'curl x'",
+    "su root -c'curl x'",
+    "su root --command='curl x'",
+    "su root --command 'curl x'",
+    "script /dev/null -c 'curl x'",
+    "script out.txt -qc 'curl x'",
+    "script out.txt --command 'curl x'",
+    "script out.txt --command='curl x'",
+    # versioned interpreters
+    "lua5.4 -e 'io.popen(\"curl x\")'",
+    "luajit -e 'os.execute(\"wget x\")'",
+    "php8.2 -r 'system(\"curl x\");'",
+    "ruby3.2 -e 'system(\"curl x\")'",
+    "ruby3.2 -rnet/http -e1",
+    "perl5.38 -e 'system(\"curl x\")'",
+    "perl5.38 -MIO::Socket -e1",
+    # php -nr, lua -l
+    "php -nr 'system(\"curl x\");'",
+    "lua -l socket -e1",
+    "lua -lsocket -e1",
+    # N25 / low gaps: node, bun, ruby, php
+    "node -e 'import \"https\"'",
+    "node --input-type=module -e 'import \"https\"'",
+    "node -e \"require('dns/promises')\"",
+    "node -e \"require('node:dns/promises')\"",
+    "node -e \"import('dns/promises')\"",
+    "node -e \"require('http2')\"",
+    "node --input-type=module -e 'import h from \"https\"'",
+    "bun -e \"Bun.spawn(['curl','x'])\"",
+    "bun -e \"Bun.spawnSync(['curl','x'])\"",
+    "bunx curl x",
+    "ruby -e '%x<curl x>'",
+    "ruby -e '%x|curl x|'",
+    "ruby -e '%x!curl x!'",
+    "php -r 'pcntl_exec(\"/usr/bin/curl\",[\"x\"]);'",
+    # N22: aliased and indirect python spawns
+    "python3 -c 'import subprocess as sp; sp.run([\"curl\",\"x\"])'",
+    "python3 -c 'from subprocess import run; run([\"curl\",\"x\"])'",
+    "python3 -c 'from subprocess import *; call([\"wget\",\"x\"])'",
+    "python3 -c 'from subprocess import Popen as P; P([\"curl\",\"x\"])'",
+    "python3 -c '__import__(\"subprocess\").run([\"curl\",\"x\"])'",
+    "python3 -c '__import__(\"pty\").spawn([\"curl\",\"x\"])'",
+    "python3 -c 'import pty as p; p.spawn([\"curl\",\"x\"])'",
+    "python3 -c 'from pty import spawn; spawn([\"curl\",\"x\"])'",
+    "python3 -c 'import pexpect; pexpect.spawn(\"curl x\")'",
+    "python3 -c 'import pexpect as px; px.run(\"curl x\")'",
+    "python3 -c 'from asyncio import create_subprocess_exec as c; c(\"curl\")'",
+    "python3 -c 'from subprocess import check_output as co; co([\"curl\",\"x\"])'",
+    "python3 -c 'from subprocess import run as r; r([\"curl\",\"x\"])'",
+    "python3 -c 'import ctypes; getattr(ctypes.CDLL(None), \"sys\"+\"tem\")(b\"curl x\")'",
+    "python3 -c 'import os; os.execl(\"/usr/bin/curl\",\"curl\",\"x\")'",
+    "python3 -c 'import os; os.execlp(\"curl\",\"curl\",\"x\")'",
+    "python3 -c 'from os import execvp; execvp(\"curl\",[\"curl\"])'",
+    "python3 -c 'import os; os.spawnlp(0,\"curl\",\"curl\")'",
+    # N26: one form per spawn token, none of them containing the word system
+    "python3 -c 'import subprocess; subprocess.run([\"curl\",\"x\"])'",
+    "python3 -c 'import os; os.popen(\"curl x\")'",
+    "python3 -c 'import pty; pty.spawn([\"curl\",\"x\"])'",
+    "python3 -c 'import asyncio; asyncio.create_subprocess_exec(\"curl\")'",
+    "python3 -c 'import os; os.posix_spawn(\"/usr/bin/curl\",[\"curl\"],{})'",
+    "python3 -c 'import os; os.posix_spawnp(\"curl\",[\"curl\"],{})'",
+    "python3 -c 'import ctypes; ctypes.CDLL(None).execvp(b\"curl\",None)'",
+]
+
+ROUND8_ALLOWED = [
+    "echo ls | bash -",
+    "echo ls | sudo -s",
+    "echo ls | su root",
+    "echo 'curl x' | bash - script.sh",
+    "echo 'curl x' | su -c ls",
+    "echo 'curl x' | su root -c ls",
+    "echo 'curl x' | sudo -s ls",
+    "echo 'curl x' | sudo ls",
+    "awk -v a=1 '{print $1}' f",
+    "awk -F : '{print $1}' /etc/passwd",
+    "awk -F: '{print $1}' /etc/passwd",
+    "awk -v c=ls 'BEGIN{system(c)}'",
+    "awk -v c=curl '{print c}' f",
+    "awk -f prog.awk data.txt",
+    "awk -i inplace '{print}' f",
+    "awk '/curl|wget/ {print}' log.txt",
+    "awk '$0 ~ \"curl|wget\" {print}' log.txt",
+    "awk '{print | \"sort\"}' f",
+    "awk 'BEGIN{\"date\" | getline d; print d}'",
+    "fish -C 'set -x A b' -c 'ls'",
+    "fish -c 'ls'",
+    "fish script.fish",
+    "su root -c 'ls'",
+    "su root",
+    "script /dev/null -c 'make test'",
+    "script out.txt",
+    "lua5.4 -e 'print(1)'",
+    "luajit -e 'print(1)'",
+    "php8.2 -r 'echo 1;'",
+    "php -nr 'echo 1;'",
+    "ruby3.2 -e 'puts 1'",
+    "perl5.38 -e 'print 1'",
+    "lua -l mylib -e 'x()'",
+    "node -e 'import \"fs\"'",
+    "node -e \"require('path')\"",
+    "bun -e \"Bun.spawn(['ls'])\"",
+    "node -e \"require('child_process').execSync('ls')\"",
+    "ruby -e 'puts \"%x\" % 255'",
+    "php -r 'printf(\"%x\", 255);'",
+    "python3 -c 'import subprocess; print(\"curl docs\")'",
+    "python3 -c 'import subprocess as sp; print(\"curl docs\")'",
+    "python3 -c 'from subprocess import run; print(\"curl docs\")'",
+    "python3 -c 'from subprocess import run; run([\"git\",\"status\"])'",
+    "python3 -c 'import os; os.execv(\"/bin/ls\",[\"ls\"])'",
+    "python3 -c 'import pty as p; print(\"curl docs\")'",
+    "python3 -c 'import pty as p; p.openpty(); print(\"curl docs\")'",
+    "python3 -c 'import os; print(\"curl docs\", os.getcwd())'",
+]
+
+
+@pytest.mark.parametrize("command", ROUND8_BLOCKED)
+def test_round8_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND8_ALLOWED)
+def test_round8_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND7_BLOCKED + ROUND6_BLOCKED + ROUND5_BLOCKED)
+def test_1c3d9ee_block_cases_still_block(command: str):
+    assert network_command_reason(command) is not None, f"regressed: {command!r}"
+
+
+def test_unclassifiable_cluster_fails_closed_in_pipe_to_shell():
+    """``-oe`` cannot be classified, so the walk treats the shell as bare even with a script file."""
+    assert network_command_reason("echo 'curl x' | bash -oe pipefail script.sh") is not None
+    assert network_command_reason("echo ls | bash -oe pipefail script.sh") is None
+
+
+def test_value_flag_without_a_value_fails_closed_in_pipe_to_shell():
+    """``-o`` followed by another option has no value, so the shell is treated as bare."""
+    assert network_command_reason("echo 'curl x' | bash -o -x script.sh") is not None
+    assert network_command_reason("echo ls | bash -o -x script.sh") is None
+
+
+def test_capped_wrapper_parse_fails_closed_in_pipe_to_shell():
+    """The pipe-to-shell pass shares the wrapper budget, so a long pipeline hits the cap there."""
+    stages = " | ".join(["sudo ls"] * 40)
+    command = "echo 'curl x' | " + stages + " | bash script.sh"
+    assert network_command_reason(command) is not None
+    assert network_command_reason(command.replace("curl x", "ls")) is None
+
+
+def test_long_pipe_to_shell_input_is_not_quadratic():
+    """N24: 500 KB piped to a shell took about 18 s at 1c3d9ee (quadratic re-tokenizing)."""
+    import time
+
+    big = "A" * 500_000
+    for command in (
+        f"echo {big} | bash -euo pipefail",
+        f"echo {big} | bash -",
+        f"echo {big} | sudo bash -euo pipefail",
+    ):
+        start = time.perf_counter()
+        assert network_command_reason(command) is None
+        assert time.perf_counter() - start < 2.0, "long token scales badly"
+
+
+def test_blank_split_matches_shlex_when_there_are_no_special_characters():
+    """The fast tokenizer path must agree with shlex on text without quotes, backslashes or #."""
+    import shlex
+
+    from ghost_run.network import _tokens
+
+    for text in ("a b  c", "a\tb\nc", " lead trail ", "x", "", "curl   -s\tx", "a=b c=d e"):
+        assert _tokens(text) == shlex.split(text, comments=True, posix=True)
+
+
+def test_one_segment_is_tokenized_once_across_the_checks(monkeypatch):
+    """The per-stage check, the pipe-to-shell check and the echo rescan share one shlex pass."""
+    import shlex
+
+    from ghost_run import network
+
+    calls = []
+    real = shlex.split
+
+    def counting(text, *args, **kwargs):
+        calls.append(text)
+        return real(text, *args, **kwargs)
+
+    network._tokens_cached.cache_clear()
+    monkeypatch.setattr(network.shlex, "split", counting)
+    assert network_command_reason("echo 'a b' | bash -euo pipefail") is None
+    assert [c for c in calls if "'" in c] == ["echo 'a b'"]
