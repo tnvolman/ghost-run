@@ -59,6 +59,8 @@ Agent session: `20261104_214059_6a6980` (~25s, 14 tool calls).
 
 ### 3. Real folder unchanged after agent
 
+Observation from this one session, not a confinement guarantee: the agent's terminal commands ran on the host, and nothing here shows they could not have touched the real folder.
+
 ```
 identical (before vs after agent): True
 files: README.md, notes.txt, src/app.py, src/unused_tmp.py
@@ -326,6 +328,6 @@ OpenRouter free route → **~$0.00**. Cap on key was $5; unused for paid models.
 - When: 2026-11-04T22:38:11.488476-05:00
 - Model: openrouter/free (key not printed)
 - Agent log: `demo/live2-agent.log`
-- Proof: real untouched until selective apply; apply one deletion; discard rest.
+- Observed in that run: the real folder was unchanged until the selective apply; one deletion was applied and the rest discarded. One session, not a confinement guarantee.
 - UI screenshot from that run was a local `demo/pane.png` and is not committed. The original committed shots in `demo/screenshots/` are headless Chrome against the loopback page. The macOS Hermes Desktop v0.23.1 shots in `demo/screenshots/desktop-macos-*.png` were taken at 54badf24.
 - Copy timing (~5k files): `demo/copy-timing.json` (hardlink ~0.05s, reflink ~0.09s, copy ~0.26s on this box)

@@ -65,8 +65,9 @@ def turn_on(real_root: Optional[Path] = None) -> str:
         f"Ghost Mode: ON\n"
         f"  real:  {root}\n"
         f"  ghost: {ghost}\n"
-        f"File/terminal tools now write into the ghost copy. "
-        f"Network tools/commands are blocked. "
+        f"File tools now write into the ghost copy and terminal commands start there; "
+        f"terminal commands still run on this machine (not a sandbox). "
+        f"Known network tools and a denylist of network commands are blocked (best effort). "
         f"Use /ghost status, hermes ghost diff|verify|apply|discard when done."
     )
 

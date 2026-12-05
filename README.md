@@ -1,6 +1,8 @@
 # Ghost Run
 
-**Dry-run mode for [Hermes Agent](https://hermes-agent.nousresearch.com).** While Ghost Mode is on, file writes/edits/deletes and terminal tools are redirected into a throwaway copy of your working folder. Network-touching tools and shell commands are blocked. Review the diff, then apply only the paths you want — or discard everything. Your real disk stays untouched until you say so.
+**Dry-run mode for [Hermes Agent](https://hermes-agent.nousresearch.com).** While Ghost Mode is on, Hermes file tools (`write_file`, `patch`, `read_file`, `search_files`) are pointed at a temporary copy of your working folder, and terminal commands start in that copy. Known network tools and a denylist of network shell commands are blocked. Review the diff, then apply only the paths you want — or discard everything. Ghost Run itself writes nothing to your real folder until you press Apply or run `/ghost apply`.
+
+**This is a review layer, not a sandbox.** Terminal commands and Verify still run on your machine as you, and can read or change files outside the copy (including your real folder) and reach the network. See [What Ghost Run does and does not isolate](#what-ghost-run-does-and-does-not-isolate). For real isolation, run Hermes inside a Claude Code or Cursor sandbox, a container or a VM, and use Ghost Run on top for the diff review.
 
 **Opt-in outbound.** With `GHOST_RUN_AI` unset, Ghost Run does not send file contents anywhere. Set `GHOST_RUN_AI=1` and advisory notes are requested. Inside Hermes they go through `ctx.llm.complete` (your current provider; the plugin never sees the key). Otherwise the only read is `agent.secret_scope.get_secret("OPENROUTER_API_KEY")`. If that module is missing, notes stay off. The main model key is never sent.
 
@@ -23,7 +25,7 @@ Committed review-page shots from macOS Chrome, opened by Hermes Desktop v0.23.1 
 
 - [First load](demo/screenshots/desktop-macos-01-review-load.png) — `.env` (HIGH) unticked; MED and LOW ticked.
 - [HIGH confirm](demo/screenshots/desktop-macos-02-high-confirm.png) — "Apply high-risk change(s): .env?".
-- [After Cancel](demo/screenshots/desktop-macos-03-after-cancel.png) — Cancel left all three files pending; nothing was written to disk.
+- [After Cancel](demo/screenshots/desktop-macos-03-after-cancel.png) — Cancel left all three files pending; nothing was applied to the real folder.
 
 Older headless Chrome shots on Linux, against the same loopback page, not from Hermes Desktop:
 
@@ -33,11 +35,11 @@ Older headless Chrome shots on Linux, against the same loopback page, not from H
 Manual beats:
 
 1. `cd` into `demo/fixture` (small web project with obvious unused files).
-2. `/ghost on` — Hermes copies the tree into a temp sandbox (copy-on-write reflink when the filesystem supports it, otherwise a real copy; never a hard link). Skips `.git`, `node_modules`, venvs, build dirs; configurable via `.ghost-runignore` / `GHOST_RUN_IGNORE`.
+2. `/ghost on` — Hermes copies the tree into a temporary copy (copy-on-write reflink when the filesystem supports it, otherwise a real copy; never a hard link). Skips `.git`, `node_modules`, venvs, build dirs; configurable via `.ghost-runignore` / `GHOST_RUN_IGNORE`.
 3. Ask the agent: **"delete unused files"** (or have it `write_file` / `rm` via `terminal`).
 4. `hermes ghost ui` — interactive pane on `127.0.0.1`. The command prints `http://127.0.0.1:<port>/#token=<random>`. Open that exact URL. The page checks `Host` is `127.0.0.1:<port>` or `localhost:<port>`. The fragment is read once, removed from the address bar, and sent as `X-Ghost-Run-Token`. A query-string token is ignored and does not authenticate. The Desktop pane does not fetch this port. Paste the printed URL into it and it opens that page with `ctx.os.openExternal`.
 5. `hermes ghost verify` — or press **Verify**. The first run for a project asks you to approve the command (Hermes approval prompt, or a yes/no in the terminal). The demo fixture’s `.ghost-run-test` runs `python3 scripts/ghost_verify.py` in the ghost copy (no `node_modules`). **Pass** / **Fail** is evidence only.
-6. Apply selected paths — **or** Discard. A red Verify result does not disable Apply. Real disk stays untouched until you press Apply or run `/ghost apply`.
+6. Apply selected paths — **or** Discard. A red Verify result does not disable Apply. Ghost Run writes to the real folder only when you press Apply or run `/ghost apply`. Anything the agent ran through `terminal` outside the copy is not undone by Discard.
 
 ## Install (dev)
 
@@ -54,8 +56,12 @@ Or copy this directory into `~/.hermes/plugins/ghost-run`.
 
 | Surface | Usage |
 |--------|--------|
-| Slash | `/ghost on\|off\|status\|diff\|verify\|apply [paths...]\|discard\|ui` |
-| CLI | `hermes ghost on\|off\|status\|diff\|verify\|apply [paths...]\|discard\|ui` |
+| Slash | `/ghost on\|off\|status\|diff\|verify\|apply <paths...>\|apply --all\|discard\|ui` |
+| CLI | `hermes ghost on\|off\|status\|diff\|verify\|apply <paths...>\|apply --all\|discard\|ui` |
+
+`apply` with no paths and no `--all` applies nothing: it lists the pending changes. `apply --all` applies every change in the current diff. A path that is not in the diff is skipped.
+
+Apply writes each file to a temp file next to the target and moves it into place, so it never writes through a hard link. It refuses a target that is a symlink, is hard-linked (`st_nlink > 1`), or sits under a symlinked directory, and says so in the action list.
 
 ## Exact Hermes APIs used
 
@@ -64,7 +70,7 @@ Public `PluginContext` only — **no core overrides**:
 | API | Kind | Purpose |
 |-----|------|---------|
 | `ctx.register_middleware("tool_request", ...)` | middleware | Remap `write_file` / `patch` / `read_file` / `search_files` `path`, every V4A `patch(mode="patch")` header (`Update` / `Add` / `Delete` / both ends of `Move File`), and `terminal` `workdir`/`command` paths into the ghost copy. Return `{"args": ...}`. A header that leaves the project blocks the call. |
-| `ctx.register_hook("pre_tool_call", ...)` | hook | Block with `{"action":"block","message":...}` for network tools (`web_search`, `web_extract`, `browser_*`, …), network shell (`curl`, `wget`, `ssh`, …), and paths outside the working folder. |
+| `ctx.register_hook("pre_tool_call", ...)` | hook | Block with `{"action":"block","message":...}` for network tools (`web_search`, `web_extract`, `browser_*`, …), network shell commands (`curl`, `wget`, `ssh`, `git push`, `pip install`, …; best effort, see below), and paths outside the working folder. |
 | `ctx.register_command("ghost", ...)` | slash | `/ghost on\|off\|status\|…` |
 | `ctx.register_cli_command("ghost", ...)` | CLI | `hermes ghost diff\|apply\|discard` |
 | `ctx.llm.complete(...)` | host LLM | Advisory risk notes when `GHOST_RUN_AI=1`. Uses the user's Hermes provider. The plugin does not read or forward provider keys. |
@@ -102,7 +108,7 @@ The heuristics are deterministic and always on (`ghost_run/risk.py`):
 
 | Level | Trigger |
 |---|---|
-| high | secrets files (`.env`, `*.pem`, keys, credentials) or added lines that look like keys or tokens; DB migrations / `.sql`; mass deletes (5 or more); permission changes to world-writable or newly executable |
+| high | Ghost Run's own control files (`.ghost-run-test`, `.ghost-runignore`); secrets files (`.env`, `*.pem`, keys, credentials) or added lines that look like keys or tokens; DB migrations / `.sql`; mass deletes (5 or more); permission changes to world-writable or newly executable |
 | med | single deletes; lockfiles and dependency manifests; CI, build, or deploy config; other mode changes; large diffs (300+ lines) |
 | low | everything else (new files, small edits) |
 
@@ -127,7 +133,7 @@ Command resolution, in order:
 2. File `.ghost-run-test` at the **real** project root. The first non-empty line that does not start with `#` is the command. Later lines are ignored.
 3. Otherwise Verify reports `no test command configured`.
 
-The command string is read from the environment or the real tree, then executed with **cwd = the ghost sandbox** (90s timeout, stdout/stderr capped at 12 KiB). An agent edit of `.ghost-run-test` inside the ghost copy does not change which command runs. The process itself sees ghost files, so a check script in the sandbox is what actually runs. There is no auto-discovery of pytest or npm, and Ghost Run does not install dependencies for you.
+The command string is read from the environment or the real tree, then executed on the host (no file or network confinement) with **cwd = the ghost copy** (90s timeout, stdout/stderr capped at 12 KiB). An agent edit of `.ghost-run-test` inside the ghost copy does not change which command runs. The process itself sees ghost files, so a check script in the ghost copy is what actually runs. There is no auto-discovery of pytest or npm, and Ghost Run does not install dependencies for you.
 
 **Approval, once per project and command.** Verify does not run a repo-chosen command until you approve that exact command for that project. The ask goes through Hermes' approval prompt when Hermes is installed (`once` runs this time, `session` remembers for this process, `always` is saved). Otherwise a terminal yes/no is used when stdin is a TTY; a yes is saved. Non-interactive runs with no saved approval fail closed and do not start the command. Saved approvals live in `verify-allow.json` next to the session file. That directory is under `hermes_constants.get_hermes_home()` (context-local profile, then `HERMES_HOME`, then the platform default). If that module cannot be imported, Ghost Run uses `HERMES_HOME` or `~/.hermes`. `GHOST_RUN_SESSION_FILE` still overrides the session file itself. The approval file stays outside the project, so a repo cannot approve itself. A changed command asks again.
 
@@ -154,9 +160,28 @@ Ghost copies are independent files. A hard link is the real file, so Ghost Mode 
 
 `GHOST_RUN_COPY_STRATEGY=hardlink` and `hardlink-file` are refused. `reflink`, `copy`, and the default `auto` are allowed. Ignore patterns: built-in (`.git`, `node_modules`, `.venv`, `dist`, `build`, …) plus `.ghost-runignore` and `GHOST_RUN_IGNORE=dir1,dir2`. See `demo/copy-timing.json` after `./demo/run_demo.sh`.
 
+## What Ghost Run does and does not isolate
+
+**It does:**
+
+- Point `write_file`, `patch` (including every V4A patch header), `read_file` and `search_files` at the copy, and block those calls when a path leaves the project.
+- Force a terminal call's `workdir` into the copy, and rewrite literal absolute paths of the real folder inside the command text.
+- Block `execute_code`, `send_message`, `delegate_task` and `cronjob`, and a list of known network tools.
+- Keep the real folder unchanged until Apply, and refuse to write through symlinks and hard links when it does.
+
+**It does not:**
+
+- **Confine terminal commands.** They run on your machine as you. Only `workdir` and literal real-folder absolute paths are rewritten. `~`, `$HOME`, `../..`, other absolute paths, paths a script computes, and anything a program does internally can still read or change files outside the copy, including the real folder.
+- **Confine Verify.** It runs your configured test on the host with the copy as its working directory and no file or network restrictions.
+- **Isolate the network.** The shell guard reads the command text and matches it against a denylist of programs and subcommands (`curl`, `wget`, `nc`, `ssh`, `git clone|fetch|pull|push`, `pip|npm|... install`, inline `python -c` / `node -e` code that uses sockets or HTTP, and similar), including after `;`, `&&`, `||`, `|`, in subshells and `$(...)`, and behind full paths and wrappers such as `sudo` or `env`. It cannot see what a script, a variable (`c=curl; $c x`), an alias or a compiled program does. Treat it as a best-effort guard that catches the common cases, not as a firewall. The MCP-tool rule only matches names that start with `mcp__` and contain web, http, browser, fetch or search.
+- **Intercept tools it does not know about.** Any other tool, including MCP tools that write files, runs as normal.
+- **Defend against malicious code or a determined agent.** Do not use it as a security boundary.
+
+For isolation, use the host's sandbox (Claude Code or Cursor sandboxing), a container or a VM.
+
 ## Tools that bypass the copy
 
-`execute_code`, `send_message`, `delegate_task`, and `cronjob` are blocked while Ghost Mode is on. They are not remapped into the ghost copy; blocking them is the dry-run boundary. Each concurrent tool call keeps its own pending block slot (`tool_call_id`, or the calling thread when Hermes does not pass one), so one call cannot clear another’s block.
+`execute_code`, `send_message`, `delegate_task`, and `cronjob` are blocked while Ghost Mode is on. They are not remapped into the ghost copy; they are blocked because Ghost Run cannot make them act on the copy. Each concurrent tool call keeps its own pending block slot (`tool_call_id`, or the calling thread when Hermes does not pass one), so one call cannot clear another’s block.
 
 ## Tests
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- README, `plugin.yaml` and the command text no longer say the real disk stays untouched or call Ghost Run a sandbox. They now state that terminal commands and Verify run on the host, name what is and is not isolated, and point to Claude Code or Cursor sandboxing, a container or a VM for real isolation. The `sandbox` catalog tag is removed.
+- Network shell guard rewritten. It used to catch only `ls;curl x`. It now splits on `;`, `&&`, `||`, `|`, `&`, newlines, subshells, backticks and `$(...)`, sees through full paths, quoting, `sudo`/`env`/`timeout` wrappers, `bash -c` and `eval`, and checks git and package-manager subcommands and inline `python -c` / `node -e` code. It is still a best-effort denylist, not a sandbox.
+- Apply no longer writes through a real-side hard link. It writes a temp file and moves it into place, and refuses targets that are symlinks, hard-linked, or under a symlinked directory.
+- `apply` with no paths now lists the pending changes and needs `--all` (CLI and slash). A path that is not in the diff is skipped instead of copied anyway.
+- Edits to `.ghost-run-test` and `.ghost-runignore` are rated HIGH, not LOW.
+
 - Multi-file `patch(mode="patch")` headers are remapped into the ghost copy. A path that leaves the project blocks the call.
 - Advisory notes use `ctx.llm.complete` inside Hermes. The OpenRouter fallback reads `OPENROUTER_API_KEY` only through `agent.secret_scope.get_secret`, and stays off when that module is missing. The main model key is not read.
 - The loopback review page sends no CORS header. The session token is in the URL fragment and then the `X-Ghost-Run-Token` header; a query-string token is ignored and does not authenticate. The Desktop pane opens the printed URL with `ctx.os.openExternal` via `host.openWorkspace` (or `ctx.register({ area: 'panes' })` when that host method is absent).

@@ -44,12 +44,13 @@ def register(ctx) -> None:
     )
     ctx.register_cli_command(
         "ghost",
-        help="Ghost Run dry-run sandbox (diff / verify / apply / discard)",
+        help="Ghost Run dry-run review layer (diff / verify / apply / discard)",
         setup_fn=setup_cli,
         handler_fn=handle_cli,
         description=(
-            "Redirect file and terminal tools into a throwaway copy of the "
-            "working folder, review the diff, optionally verify with one configured "
-            "test, then apply selected paths or discard."
+            "Point file tools at a temporary copy of the working folder (terminal "
+            "commands start there but still run on the host; this is not a sandbox), "
+            "review the diff, optionally verify with one configured test, then apply "
+            "selected paths or discard."
         ),
     )

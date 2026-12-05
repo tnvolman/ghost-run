@@ -106,3 +106,51 @@ def test_demo_run_leftovers_are_untracked():
     assert "demo/live-run.md" in tracked
     assert "demo/fixture/scripts/ghost_verify.py" in tracked
     assert "demo/run_demo.sh" in tracked
+
+
+def _tree_hash(root):
+    import hashlib
+
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            h.update(str(p.relative_to(root)).encode())
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def test_docs_do_not_overclaim_isolation():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    for text in (readme, plugin):
+        low = text.lower()
+        assert "stays untouched" not in low
+        assert "real disk" not in low
+        assert "not a sandbox" in low
+        assert "host" in low
+    assert "sandbox" not in [
+        line.strip()[2:] for line in plugin.splitlines() if line.strip().startswith("- ")
+    ]
+    assert "not a sandbox" in project.lower()
+    assert "best-effort" in readme.lower() or "best effort" in readme.lower()
+    for pointer in ("Claude Code", "Cursor"):
+        assert pointer in readme
+
+
+def test_ghost_mode_itself_leaves_the_real_folder_unchanged(demo_project):
+    from ghost_run.commands import turn_on
+    from ghost_run.hooks import on_pre_tool_call
+    from ghost_run.middleware import on_tool_request
+
+    before = _tree_hash(demo_project)
+    turn_on(demo_project)
+    target = str(demo_project / "notes.txt")
+    args = {"path": target, "content": "changed\n"}
+    out = on_tool_request(tool_name="write_file", args=args, tool_call_id="t1")
+    on_pre_tool_call(tool_name="write_file", args=(out or {}).get("args", args), tool_call_id="t1")
+    ghost_args = (out or {}).get("args", args)
+    from pathlib import Path
+
+    Path(ghost_args["path"]).write_text("changed\n", encoding="utf-8")
+    assert _tree_hash(demo_project) == before
