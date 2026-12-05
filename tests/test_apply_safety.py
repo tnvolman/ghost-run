@@ -117,14 +117,158 @@ def test_failed_copy_leaves_no_temp_file_and_the_original(tmp_path: Path, monkey
     state = get_state()
     (state.ghost_root / "f.txt").write_text("from ghost\n", encoding="utf-8")
 
-    def boom(*_a, **_k):
-        raise OSError("disk full")
+    real_rename = os.rename
 
+    def boom(*_a, **_k):
+        raise OSError(28, "No space left on device")
+
+    # Cover both the descriptor-relative path (os.rename) and the fallback (os.replace).
+    monkeypatch.setattr(apply_mod.os, "rename", boom)
     monkeypatch.setattr(apply_mod.os, "replace", boom)
-    with pytest.raises(OSError):
-        apply_paths(state, ["f.txt"])
+    actions = apply_paths(state, ["f.txt"])
+    monkeypatch.setattr(apply_mod.os, "rename", real_rename)
+
+    assert any(a.startswith("failed f.txt") and "No space left" in a for a in actions)
     assert (root / "f.txt").read_text(encoding="utf-8") == "original\n"
     assert [p for p in root.rglob(".ghost-run-tmp-*")] == []
+
+
+def test_one_failing_path_does_not_hide_the_others(tmp_path: Path):
+    """A2: an I/O error on one path is reported; the rest are still applied and listed."""
+    root = _project(tmp_path)
+    (root / "x").mkdir()  # a real directory where the ghost will have a file
+    (root / "x" / "keep.txt").write_text("keep\n", encoding="utf-8")
+    turn_on(root)
+    state = get_state()
+    ghost = state.ghost_root
+    (ghost / "a.txt").write_text("a\n", encoding="utf-8")
+    (ghost / "f.txt").write_text("from ghost\n", encoding="utf-8")
+    # ghost "x" is a file while real "x" is a directory.
+    import shutil
+
+    shutil.rmtree(ghost / "x")
+    (ghost / "x").write_text("now a file\n", encoding="utf-8")
+    (ghost / "z.txt").write_text("z\n", encoding="utf-8")
+
+    actions = apply_paths(state, None, all_changes=True)
+
+    assert (root / "a.txt").read_text(encoding="utf-8") == "a\n"
+    assert (root / "f.txt").read_text(encoding="utf-8") == "from ghost\n"
+    assert (root / "z.txt").read_text(encoding="utf-8") == "z\n"
+    joined = "\n".join(actions)
+    assert "applied a.txt" in joined and "applied z.txt" in joined
+    from ghost_run.apply import summarize
+
+    summary = summarize(actions)
+    assert " applied" in summary and "failed" in summary
+    assert not summary.startswith("0 applied")
+    assert (root / "x").is_dir()  # the real directory was not clobbered by the file
+    assert any(a.startswith("failed x ") for a in actions)
+    assert [p for p in root.rglob(".ghost-run-tmp-*")] == []
+
+
+def test_slash_apply_reports_applied_and_failed(tmp_path: Path):
+    root = _project(tmp_path)
+    (root / "x").mkdir()
+    (root / "x" / "keep.txt").write_text("keep\n", encoding="utf-8")
+    turn_on(root)
+    state = get_state()
+    import shutil
+
+    (state.ghost_root / "f.txt").write_text("from ghost\n", encoding="utf-8")
+    shutil.rmtree(state.ghost_root / "x")
+    (state.ghost_root / "x").write_text("file\n", encoding="utf-8")
+
+    text = slash_ghost("apply --all")
+
+    assert "applied f.txt" in text
+    assert "failed" in text.lower()
+    assert "failed x" in text and "1 failed" in text
+
+
+@needs_posix_links
+def test_parent_swapped_for_symlink_after_the_check_cannot_redirect_the_write(
+    tmp_path: Path, monkeypatch
+):
+    """A1: swap a parent dir for a symlink between the path check and the write."""
+    import ghost_run.apply as apply_mod
+
+    root = _project(tmp_path)
+    outside_dir = tmp_path / "outside-dir"
+    outside_dir.mkdir()
+    turn_on(root)
+    state = get_state()
+    (state.ghost_root / "src" / "g.txt").write_text("from ghost\n", encoding="utf-8")
+
+    real_check = apply_mod._dest_problem
+
+    def check_then_swap(real_root, dest, *, writing):
+        verdict = real_check(real_root, dest, writing=writing)
+        if verdict is None and writing and dest.name == "g.txt":
+            # The attacker wins the race: src/ becomes a symlink to an outside dir.
+            (root / "src" / "g.txt").unlink()
+            (root / "src").rmdir()
+            (root / "src").symlink_to(outside_dir)
+        return verdict
+
+    monkeypatch.setattr(apply_mod, "_dest_problem", check_then_swap)
+    actions = apply_paths(state, ["src/g.txt"])
+
+    assert list(outside_dir.iterdir()) == [], "write landed in the outside directory"
+    assert any(a.startswith("refused src/g.txt") for a in actions)
+    assert [p for p in tmp_path.rglob(".ghost-run-tmp-*")] == []
+
+
+@needs_posix_links
+def test_destination_swapped_for_symlink_after_the_check_is_replaced_not_followed(
+    tmp_path: Path, monkeypatch
+):
+    import ghost_run.apply as apply_mod
+
+    root = _project(tmp_path)
+    outside = tmp_path / "outside-target.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    turn_on(root)
+    state = get_state()
+    (state.ghost_root / "f.txt").write_text("from ghost\n", encoding="utf-8")
+    real_check = apply_mod._dest_problem
+
+    def check_then_swap(real_root, dest, *, writing):
+        verdict = real_check(real_root, dest, writing=writing)
+        if verdict is None and writing and dest.name == "f.txt":
+            (root / "f.txt").unlink()
+            (root / "f.txt").symlink_to(outside)
+        return verdict
+
+    monkeypatch.setattr(apply_mod, "_dest_problem", check_then_swap)
+    apply_paths(state, ["f.txt"])
+
+    assert outside.read_text(encoding="utf-8") == "outside\n"
+
+
+def test_apply_creates_missing_parent_directories(tmp_path: Path):
+    root = _project(tmp_path)
+    turn_on(root)
+    state = get_state()
+    (state.ghost_root / "new" / "deep").mkdir(parents=True)
+    (state.ghost_root / "new" / "deep" / "n.txt").write_text("n\n", encoding="utf-8")
+
+    actions = apply_paths(state, ["new/deep/n.txt"])
+
+    assert (root / "new" / "deep" / "n.txt").read_text(encoding="utf-8") == "n\n"
+    assert any("applied new/deep/n.txt" in a for a in actions)
+
+
+def test_delete_goes_through_the_same_checks(tmp_path: Path):
+    root = _project(tmp_path)
+    turn_on(root)
+    state = get_state()
+    (state.ghost_root / "src" / "g.txt").unlink()
+
+    actions = apply_paths(state, ["src/g.txt"])
+
+    assert not (root / "src" / "g.txt").exists()
+    assert any("removed src/g.txt" in a for a in actions)
 
 
 def test_path_not_in_the_diff_is_skipped_not_forced(tmp_path: Path):

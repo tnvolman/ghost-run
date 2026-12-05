@@ -6,7 +6,7 @@ Command resolution order:
   3. Otherwise a clear error: ``no test command configured``
 
 The command line is read from the real project (or the environment), then
-executed with cwd set to the ghost sandbox. Apply is never blocked on the
+executed with cwd set to the ghost copy. Apply is never blocked on the
 result — Pass/Fail is evidence for the human.
 """
 
@@ -472,7 +472,7 @@ def run_verify(
     timeout: Optional[float] = None,
     environ: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Resolve and run the configured test in the ghost sandbox.
+    """Resolve and run the configured test in the ghost copy.
 
     Persists the result on ``state`` (and the session file) so the UI can
     reload it. Never raises for a failed or missing test — callers display
@@ -485,14 +485,14 @@ def run_verify(
     if state.real_root is None or state.ghost_root is None:
         return _persist(
             state,
-            _result(status="error", error="no active sandbox (try hermes ghost on first)"),
+            _result(status="error", error="no active ghost copy (try hermes ghost on first)"),
         )
     if not state.ghost_root.exists():
         return _persist(
             state,
             _result(
                 status="error",
-                error=f"sandbox missing at {state.ghost_root}",
+                error=f"ghost copy missing at {state.ghost_root}",
                 cwd=str(state.ghost_root),
             ),
         )

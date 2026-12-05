@@ -70,7 +70,7 @@ def current_diff_payload() -> Dict[str, Any]:
     if state.real_root is None or state.ghost_root is None:
         return {
             "ok": False,
-            "error": "no active sandbox (try hermes ghost on first)",
+            "error": "no active ghost copy (try hermes ghost on first)",
             "enabled": bool(state.enabled),
             "changes": [],
             "counts": {"added": 0, "modified": 0, "deleted": 0},
@@ -78,7 +78,7 @@ def current_diff_payload() -> Dict[str, Any]:
     if not state.ghost_root.exists():
         return {
             "ok": False,
-            "error": f"sandbox missing at {state.ghost_root}",
+            "error": f"ghost copy missing at {state.ghost_root}",
             "enabled": bool(state.enabled),
             "changes": [],
             "counts": {"added": 0, "modified": 0, "deleted": 0},
@@ -381,7 +381,7 @@ async function loadDiff() {
   const data = await res.json();
   const meta = document.getElementById('meta');
   if (!data.ok) {
-    meta.textContent = data.error || 'No sandbox';
+    meta.textContent = data.error || 'No ghost copy';
     document.getElementById('counts').textContent = '';
     state.changes = [];
     render();
@@ -502,7 +502,7 @@ document.getElementById('applyBtn').onclick = async () => {
 };
 
 document.getElementById('discardBtn').onclick = async () => {
-  if (!confirm('Discard the entire ghost sandbox?')) return;
+  if (!confirm('Discard the entire ghost copy?')) return;
   const res = await fetch(api('/api/discard'), withAuth({ method: 'POST' }));
   const data = await res.json();
   toast(data.message || (data.ok ? 'Discarded' : 'discard failed'));
@@ -539,14 +539,14 @@ def _apply_http(payload: Any) -> Tuple[int, Dict[str, Any]]:
         cleaned.append(rel)
     state = get_state()
     if state.real_root is None or state.ghost_root is None or not state.ghost_root.exists():
-        return 400, {"ok": False, "error": "no active sandbox"}
+        return 400, {"ok": False, "error": "no active ghost copy"}
     report = compute_diff(state.real_root, state.ghost_root)
     known = {ch.path for ch in report.all_changes}
     if any(rel not in known for rel in cleaned):
         return 400, {"ok": False, "error": "every path must be in the current diff"}
     try:
         actions = apply_paths(state, cleaned)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         return 400, {"ok": False, "error": str(exc)}
     return 200, {"ok": True, "actions": actions}
 

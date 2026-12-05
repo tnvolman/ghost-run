@@ -6,7 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Optional
 
-from .apply import apply_paths, discard_session
+from .apply import apply_paths, discard_session, summarize
 from .diff import compute_diff
 from .report import write_html_report
 from .sandbox import create_ghost_copy, discard_ghost_copy
@@ -42,7 +42,7 @@ def turn_on(real_root: Optional[Path] = None) -> str:
         return _status_text() + "\n(already on)"
 
     root = (real_root or Path.cwd()).resolve()
-    # Replace any stale sandbox.
+    # Replace any stale ghost copy.
     if state.ghost_root:
         discard_ghost_copy(state.ghost_root)
 
@@ -80,11 +80,11 @@ def turn_off(*, discard: bool = True) -> str:
     if discard:
         msg = discard_session(state)
     else:
-        # Keep sandbox on disk for later apply, but stop remapping.
+        # Keep the ghost copy on disk for later apply, but stop remapping.
         state.enabled = False
         state.save()
         msg = (
-            f"Ghost Mode: OFF (sandbox kept at {state.ghost_root}; "
+            f"Ghost Mode: OFF (ghost copy kept at {state.ghost_root}; "
             f"run hermes ghost apply|discard next)"
         )
     return msg
@@ -98,7 +98,7 @@ def slash_ghost(raw_args: str) -> str:
     if cmd in ("on", "start", "enable"):
         return turn_on()
     if cmd in ("off", "stop", "disable"):
-        # Default off discards; pass "keep" to retain sandbox.
+        # Default off discards; pass "keep" to retain the ghost copy.
         keep = len(parts) > 1 and parts[1].lower() in ("keep", "retain")
         return turn_off(discard=not keep)
     if cmd in ("status", "stat", ""):
@@ -116,9 +116,9 @@ def slash_ghost(raw_args: str) -> str:
             return "ghost-run: use either --all or explicit paths, not both. Nothing was applied."
         try:
             actions = apply_paths(get_state(), paths or None, all_changes=all_flag)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             return str(exc)
-        return "Applied:\n" + "\n".join(f"  {a}" for a in actions)
+        return "Applied:\n" + "\n".join(f"  {a}" for a in actions) + f"\n{summarize(actions)}"
     if cmd == "ui":
         # Non-blocking hint — full server via CLI `hermes ghost ui`
         return (
@@ -137,7 +137,7 @@ def slash_ghost(raw_args: str) -> str:
 def cli_diff() -> str:
     state = get_state()
     if state.real_root is None or state.ghost_root is None:
-        return "ghost-run: no active sandbox (try /ghost on first)"
+        return "ghost-run: no active ghost copy (try /ghost on first)"
     report = compute_diff(state.real_root, state.ghost_root)
     html_path = state.ghost_root / "ghost-run-diff.html"
     write_html_report(report, html_path)
@@ -154,7 +154,7 @@ def setup_cli(subparser: argparse.ArgumentParser) -> None:
         "verify",
         help="Run the configured test in the ghost copy (advisory; does not block apply)",
     )
-    sub.add_parser("discard", help="Delete the ghost sandbox and turn off")
+    sub.add_parser("discard", help="Delete the ghost copy and turn off")
 
     apply_p = sub.add_parser(
         "apply", help="Copy selected (or, with --all, every) ghost change onto the real folder"
@@ -176,9 +176,9 @@ def setup_cli(subparser: argparse.ArgumentParser) -> None:
         "--root",
         type=str,
         default=None,
-        help="Working folder to sandbox (default: cwd)",
+        help="Working folder to copy (default: cwd)",
     )
-    sub.add_parser("off", help="Disable Ghost Mode and discard the sandbox")
+    sub.add_parser("off", help="Disable Ghost Mode and discard the ghost copy")
 
     ui_p = sub.add_parser(
         "ui",
@@ -223,12 +223,13 @@ def handle_cli(args: argparse.Namespace) -> None:
             return
         try:
             actions = apply_paths(get_state(), paths or None, all_changes=all_flag)
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             print(exc)
             return
         print("Applied:")
         for a in actions:
             print(f"  {a}")
+        print(summarize(actions))
         return
     if action == "ui":
         try:

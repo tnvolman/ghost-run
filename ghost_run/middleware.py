@@ -1,4 +1,4 @@
-"""tool_request middleware: remap file/terminal paths into the ghost sandbox."""
+"""tool_request middleware: remap file/terminal paths into the ghost copy."""
 
 from __future__ import annotations
 
@@ -193,7 +193,7 @@ def on_tool_request(
                 new_args["command"] = rewritten
                 changed = True
 
-        # Force workdir into the ghost sandbox.
+        # Force workdir into the ghost copy.
         workdir = new_args.get("workdir")
         if workdir:
             remapped, err = remap_to_ghost(str(workdir), state.real_root, state.ghost_root)

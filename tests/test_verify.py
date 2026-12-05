@@ -210,7 +210,7 @@ def test_no_sandbox(monkeypatch):
     reset_state()
     result = run_verify(get_state(), timeout=5)
     assert result["status"] == "error"
-    assert "no active sandbox" in result["error"]
+    assert "no active ghost copy" in result["error"]
 
 
 def test_demo_fixture_verifies_without_install(tmp_path: Path, monkeypatch):
