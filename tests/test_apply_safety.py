@@ -464,4 +464,3 @@ def test_pre_check_alone_refuses_a_symlink_destination(tmp_path: Path, monkeypat
     assert inside.read_text(encoding="utf-8") == "inside\n"
     assert (root / "f.txt").is_symlink()
     assert any(a.startswith("refused f.txt") and "destination is a symlink" in a for a in actions)
-
