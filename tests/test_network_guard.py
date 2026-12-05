@@ -895,6 +895,8 @@ ROUND8_BLOCKED = [
     "awk --field-separator=: 'BEGIN{system(\"curl x\")}'",
     "awk --assign=a=1 'BEGIN{system(\"curl x\")}'",
     "awk -e 'BEGIN{system(\"curl x\")}'",
+    "awk -e'BEGIN{system(\"curl x\")}'",
+    "awk -e 'x=1' -e 'BEGIN{system(\"curl x\")}'",
     "awk --source 'BEGIN{system(\"curl x\")}'",
     "awk --source='BEGIN{system(\"curl x\")}'",
     "awk -- 'BEGIN{system(\"curl x\")}'",
