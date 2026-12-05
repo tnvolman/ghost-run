@@ -11,6 +11,7 @@
 - Self-tamper names match case-insensitively. UI and message strings say "ghost copy", not "sandbox".
 - Review follow-ups (round 3): wrapper parsing is work-capped and fails closed at the cap (including nested `sudo --a` padding); grouped short flags on `sudo`/`doas`/`env` are split; grouped/attached Python `-c`/`-m` and spaced `perl -M` are caught; `find -exec`, `busybox`, `parallel`, and `echo … | sh` are checked. A guard error blocks rather than raising. `browser_*` and `WebFetch` are blocked by name. On platforms without `dir_fd`/`O_NOFOLLOW`, Apply refuses the file write instead of a racy fallback.
 - Review follow-ups (round 4): a shell `-c` is found after later options or `--`; inline spawn checks look for a spawn API and a network tool anywhere in the same snippet (no 240-character window); perl `system`/`exec`/`qx`/backticks/open-pipe to curl or wget are caught; `plugin.yaml` known_issues names the same network gaps as the README.
+- Review follow-ups (round 5): value-taking shell flags (`-o`, `-O`, `--rcfile`, `--init-file`) before or after `-c` no longer hide the command; an unknown shell option fails closed. perl `system`/`exec` without parentheses, `system qw(…)`, and `exec {…}` are caught, and perl `open` has no distance window.
 - Edits to `.ghost-run-test` and `.ghost-runignore` are rated HIGH, not LOW.
 
 - Multi-file `patch(mode="patch")` headers are remapped into the ghost copy. A path that leaves the project blocks the call.
