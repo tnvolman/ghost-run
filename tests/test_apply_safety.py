@@ -433,3 +433,35 @@ def test_refused_fallback_does_not_follow_a_parent_swap(tmp_path: Path, monkeypa
 
     assert list(outside_dir.iterdir()) == [], "write landed in the outside directory"
     assert any(a.startswith("refused src/g.txt") for a in actions)
+
+
+@needs_posix_links
+def test_pre_check_alone_refuses_a_symlink_destination(tmp_path: Path, monkeypatch):
+    """Governor 5: the _dest_problem layer (apply.py:260) must refuse on its own.
+
+    The fd-layer write is patched to fail if it is reached, so a pass cannot
+    be credited to _atomic_replace_nofollow.
+    """
+    import ghost_run.apply as apply_mod
+
+    root = _project(tmp_path)
+    inside = root / "inside.txt"
+    inside.write_text("inside\n", encoding="utf-8")
+    turn_on(root)
+    state = get_state()
+    # An in-tree symlink: an outside target would be refused as "outside
+    # project root" by contained_path before _dest_problem runs.
+    (root / "f.txt").unlink()
+    (root / "f.txt").symlink_to("inside.txt")
+    (state.ghost_root / "f.txt").write_text("from ghost\n", encoding="utf-8")
+
+    def fd_layer_must_not_run(*_a, **_k):
+        raise AssertionError("pre-check should have refused before the fd layer")
+
+    monkeypatch.setattr(apply_mod, "_atomic_replace_nofollow", fd_layer_must_not_run)
+    actions = apply_paths(state, ["f.txt"])
+
+    assert inside.read_text(encoding="utf-8") == "inside\n"
+    assert (root / "f.txt").is_symlink()
+    assert any(a.startswith("refused f.txt") and "destination is a symlink" in a for a in actions)
+
