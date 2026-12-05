@@ -202,5 +202,22 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "process.binding",
         "ltrace",
         "pwsh",
+        "(echo curl x) | bash -s",
+        "bash < file",
+        "-f FILE",
+        "importlib.import_module",
+        "Every path is linear",
+        "2.8 seconds",
     ):
         assert needle in plugin, f"plugin.yaml known_issues does not mention {needle!r}"
+
+
+def test_readme_and_plugin_yaml_state_the_same_measured_worst_case():
+    """Round 9: the timing claim names the measured worst case, and the old figure is gone."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    for text in (readme, plugin):
+        assert "2.8 seconds" in text
+        assert "about 2.5 seconds" not in text
+        assert "takes about 2.5" not in text
+    assert "(echo curl x) | bash -s" in readme and "bash < file" in readme
