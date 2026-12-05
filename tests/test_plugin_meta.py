@@ -197,5 +197,7 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "best-effort",
         "here-string",
         "500 KB",
+        "getattr",
+        "unshare",
     ):
         assert needle in plugin, f"plugin.yaml known_issues does not mention {needle!r}"
