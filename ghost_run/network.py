@@ -109,6 +109,9 @@ _WRAPPERS: FrozenSet[str] = frozenset(
         "nice", "ionice", "timeout", "stdbuf", "setsid", "xargs", "watch", "chronic",
         "busybox", "parallel", "su", "script", "strace", "chroot",
         "runuser", "taskset", "chrt", "setpriv", "systemd-run",
+        "torsocks", "proxychains", "proxychains4", "pkexec", "firejail", "bwrap",
+        "valgrind", "fakeroot", "nix-shell", "expect", "spawn", "unbuffer",
+        "catchsegv", "tsp", "rlwrap", "dbus-launch",
     }
 )
 _WRAPPER_VALUE_OPTS = {
@@ -129,6 +132,28 @@ _WRAPPER_VALUE_OPTS = {
     "runuser": {"-u", "-g", "-G", "-s", "-c", "--user", "--group", "--supp-group", "--shell", "--command"},
     "taskset": {"-c", "--cpu-list"},
     "systemd-run": {"-p", "-E", "-u", "-H", "-M"},
+    "torsocks": {"-a", "-P", "-u", "-p"},
+    "proxychains": {"-f"},
+    "proxychains4": {"-f"},
+    "pkexec": {"--user"},
+    "nix-shell": {"-p", "-I", "-A", "--attr", "--arg", "--argstr"},
+    "expect": {"-c", "-f", "-b"},
+    "bwrap": {
+        "--tmpfs", "--proc", "--dev", "--mqueue", "--dir", "--chdir", "--uid", "--gid",
+        "--hostname", "--unsetenv", "--cap-add", "--cap-drop", "--seccomp", "--sync-fd",
+        "--userns", "--userns2", "--pidns", "--block-fd", "--userns-block-fd",
+        "--info-fd", "--json-status-fd", "--lock-file", "--exec-label", "--file-label",
+        "--overlay-src", "--tmp-overlay", "--ro-overlay", "--args", "--perms", "--size",
+    },
+}
+# bwrap options that take two (or three) operands before the command.
+_WRAPPER_VALUE_COUNT = {
+    "bwrap": {
+        "--bind": 2, "--bind-try": 2, "--dev-bind": 2, "--dev-bind-try": 2,
+        "--ro-bind": 2, "--ro-bind-try": 2, "--symlink": 2, "--setenv": 2,
+        "--file": 2, "--bind-data": 2, "--ro-bind-data": 2, "--chmod": 2,
+        "--overlay": 3,
+    },
 }
 # ``taskset MASK cmd`` and ``chrt PRIORITY cmd`` take a leading operand that is
 # not the command, so the guard tries both readings.
@@ -138,6 +163,8 @@ _WRAPPER_COMMAND_OPTS = {
     "su": frozenset({"-c", "--command"}),
     "script": frozenset({"-c", "--command"}),
     "runuser": frozenset({"-c", "--command"}),
+    "nix-shell": frozenset({"--run", "--command"}),
+    "expect": frozenset({"-c"}),
 }
 _SHELLS: FrozenSet[str] = frozenset({
     "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "rbash", "csh", "tcsh",
@@ -149,8 +176,8 @@ _KEYWORDS: FrozenSet[str] = frozenset(
 # Interpreters: block inline code (``-c`` / ``-e``) or stdin code that looks
 # like it uses the network, and a few network ``-m`` modules.
 _INTERPRETER = re.compile(
-    r"^(?:python[-0-9.]*[dtm]{0,2}|pypy[-0-9.]*|node[0-9.]*|nodejs[0-9.]*|deno|bun|"
-    r"j?ruby[-0-9.]*|perl[-0-9.]*|php[-0-9.]*|lua[-0-9.]*|luajit[-0-9.]*|rscript|pwsh|powershell)$"
+    r"^(?:pythonw?[-0-9.]*[dtm]{0,2}|pypy[-0-9.]*|node[0-9.]*|nodejs[0-9.]*|deno|bun|"
+    r"j?ruby[-0-9.]*|perl[-0-9.]*|php(?:-cli|-cgi)?[-0-9.]*|lua[-0-9.]*|luajit[-0-9.]*|rscript|r|pwsh|powershell)$"
 )
 _INLINE_FLAGS = {"-c", "-e", "-E", "-r", "-p", "--eval", "--print", "-command", "-Command"}
 _NETWORK_PY_MODULES = (
@@ -167,7 +194,15 @@ _NETWORK_CODE = re.compile(
     r"import\s*['\"`]" + _NODE_NET + r"['\"`]|"
     r"from\s+['\"`]" + _NODE_NET + r"['\"`]|net/http|net::http|lwp|"
     r"io::socket|open-uri|open_uri|uri\.open|net/(?:http|https|ftp|smtp|imap|pop|telnet)|\bnet::|http::tiny|www::|mojo::useragent|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
-    r"invoke-webrequest|invoke-restmethod|webclient)"
+    r"invoke-webrequest|invoke-restmethod|webclient|"
+    r"\bDeno\.(?:connect(?:Tls)?|listen(?:Tls|Datagram)?|resolveDns|serve)\b|"
+    r"(?:import|from)\s*\(?\s*['\"`]https?://)"
+)
+# R reaches the network without a spawn: url(), readLines("http..."), httr, curl.
+# (socket* and download.file are already in _NETWORK_CODE.)
+_R_NETWORK = re.compile(
+    r"(?i)(?:\burl\s*\(|\b(?:readLines|read\.csv|read\.table|readRDS|source|"
+    r"scan|load)\s*\(\s*['\"]https?://|\bhttr2?\b|\bcurl\s*::)"
 )
 # Inline interpreter code that spawns a network tool, or opens a connection.
 # Two independent searches: a spawn API anywhere in the snippet, and a
@@ -175,7 +210,7 @@ _NETWORK_CODE = re.compile(
 #
 # _SPAWN_CALL is for node and bun. Python has its own set below, with one
 # alternative per API so that no token is covered twice.
-_SPAWN_CALL = re.compile(r"(?i)(?:child_process\b|Bun\.spawn(?:Sync)?\b)")
+_SPAWN_CALL = re.compile(r"(?i)(?:child_process\b|Bun\.spawn(?:Sync)?\b|Deno\.(?:run|Command)\b)")
 _PYTHON_SPAWN = re.compile(
     r"(?i)(?:\b(?:system|popen|posix_spawnp?|exec[lv][pe]{0,2}|spawn[lv][pe]{0,2}|"
     r"getoutput|getstatusoutput|subprocess_(?:exec|shell))\b|"
@@ -217,6 +252,11 @@ _MAX_DEPTH = 6
 # Shared across one network_text_match call. Hitting either cap fails closed.
 _MAX_WRAPPER_STATES = 32
 _MAX_WRAPPER_WORK = 64
+# Hard bound on the command text the guard analyzes. Stdlib shlex is
+# super-linear on a long quoted token (about 1 s at 250 KB, 11 s at 1 MB), so a
+# longer command is blocked instead of analyzed. Every check below runs on at
+# most this many characters.
+_MAX_COMMAND_CHARS = 128 * 1024
 
 
 _BLANKS = re.compile(r"[ \t\r\n]+")
@@ -305,6 +345,12 @@ def _split_pipelines(command: str) -> List[List[str]]:
             buf.append(c)
         elif c == "|" and (i + 1 >= n or command[i + 1] != "|"):
             flush_stage()
+            if i + 1 < n and command[i + 1] == "&":
+                i += 1  # ``|&`` is a pipe that also carries stderr
+        elif c == "&" and (
+            (buf and buf[-1] in "<>") or (i + 1 < n and command[i + 1] == ">")
+        ):
+            buf.append(c)  # ``2>&1``, ``<&0``, ``&>file`` are redirects, not ``&``
         elif c in ";&\n()`" or (c == "|" and i + 1 < n and command[i + 1] == "|"):
             flush_pipeline()
             if c == "|" and i + 1 < n and command[i + 1] == "|":
@@ -457,6 +503,8 @@ def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
                     i += 2
                 else:
                     i += 1
+            elif tok in _WRAPPER_VALUE_COUNT.get(wrapper, {}):
+                i += 1 + _WRAPPER_VALUE_COUNT[wrapper][tok]
             elif tok in value_opts:
                 i += 2
             elif tok.startswith("--") and tok != "--":
@@ -493,14 +541,19 @@ def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
     return candidates, extras, capped
 
 
-_OUT_REDIRECT = re.compile(r"^[0-9&]*>>?(.*)$")
+_REDIRECT = re.compile(
+    r"^(?:[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?"
+    r"(?:>>|>\||>&|>|<<<|<<-|<<|<&|<>|<)(.*)$"
+)
 
 
-def _strip_output_redirects(args: List[str]) -> List[str]:
-    """Drop ``2>``, ``>file`` and ``> file`` from a shell's arguments.
+def _strip_redirects(args: List[str]) -> List[str]:
+    """Drop every redirect (``2>``, ``>file``, ``> file``, ``<&0``, ``< /dev/stdin``, ``{fd}>&1``).
 
-    ``echo curl | bash 2>&1`` still reads its script from stdin, so a
-    redirect must not look like a script path.
+    ``echo curl | bash 2>&1`` and ``echo curl | bash - <&0`` still read their
+    script from the pipe, so a redirect must never look like a script path. A
+    ``bash < file`` that follows a pipe is therefore treated as reading the
+    pipe too (it blocks when the piped text names a tool).
     """
     kept: List[str] = []
     skip = False
@@ -508,7 +561,7 @@ def _strip_output_redirects(args: List[str]) -> List[str]:
         if skip:
             skip = False
             continue
-        redirect = _OUT_REDIRECT.match(tok)
+        redirect = _REDIRECT.match(tok)
         if redirect:
             skip = not redirect.group(1)
             continue
@@ -524,7 +577,7 @@ def _is_bare_shell(args: List[str]) -> bool:
     positional words follow (``bash -s -- a b``). A cluster that cannot be
     classified fails closed (treated as bare) so the piped text is scanned.
     """
-    args = _strip_output_redirects(args)
+    args = _strip_redirects(args)
     i = 0
     n = len(args)
     saw_s = False
@@ -571,6 +624,10 @@ def _stage_is_bare_shell(toks: List[str], depth: int, budget: List[int]) -> bool
     candidates, extras, capped = _wrapper_targets(program, toks[1:], budget)
     if capped:
         return True
+    # ``env -S 'sh -'`` and ``su -c sh`` hand a command line to the wrapper.
+    for extra in extras:
+        if _stage_is_bare_shell(_tokens(extra), depth + 1, budget):
+            return True
     # ``su`` and ``sudo -s`` / ``sudo -i`` start a shell. With no command
     # string it reads the script from stdin.
     if program == "su" and not extras:
@@ -585,6 +642,21 @@ def _stage_is_bare_shell(toks: List[str], depth: int, budget: List[int]) -> bool
         if _stage_is_bare_shell(cand, depth + 1, budget):
             return True
     return False
+
+
+def _stage_reads_awk_stdin(toks: List[str], depth: int, budget: List[int]) -> bool:
+    """True when this stage is awk (possibly behind wrappers) with ``-f -`` / ``-f /dev/stdin``."""
+    if not toks or depth > _MAX_DEPTH:
+        return False
+    program = _program_name(toks[0])
+    if _AWK_PROGRAM.match(program):
+        return _awk_parse(toks[1:])[2]
+    if program not in _WRAPPERS:
+        return False
+    candidates, extras, _ = _wrapper_targets(program, toks[1:], budget)
+    return any(_stage_reads_awk_stdin(c, depth + 1, budget) for c in candidates) or any(
+        _stage_reads_awk_stdin(_tokens(e), depth + 1, budget) for e in extras
+    )
 
 
 def _echo_script_args(program: str, args: List[str]) -> List[str]:
@@ -617,7 +689,7 @@ def _check_pipe_to_shell(
         if toks and _stage_is_bare_shell(toks, depth, budget):
             shell_at = idx
             break
-        if toks and _AWK_PROGRAM.match(_program_name(toks[0])) and _awk_parse(toks[1:])[2]:
+        if toks and _stage_reads_awk_stdin(toks, depth, budget):
             # ``echo 'BEGIN{...}' | awk -f -``: awk reads its program from stdin.
             shell_at = idx
             awk_stdin = True
@@ -679,6 +751,8 @@ _SHELL_VALUE_OPTS = frozenset({
 
 
 def _is_c_flag(tok: str) -> bool:
+    if tok == "--command" or tok.startswith("--command="):
+        return True
     return bool(tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])
 
 
@@ -837,17 +911,18 @@ def _check_shell(args: List[str], depth: int, budget: List[int]) -> Optional[str
 
 
 # ``-o FILE`` is handled with the other shells' value flags in _check_shell.
-_FISH_VALUE_LETTERS = "CdDf"
+_FISH_VALUE_LETTERS = "CcdDf"
 _FISH_VALUE_LONG = frozenset({"--debug", "--debug-output", "--debug-stack-frames", "--features"})
 
 
 def _fish_init_commands(args: List[str]) -> tuple:
-    """Split fish's ``-C`` / ``--init-command`` values out of *args*.
+    """Split fish's ``-C`` / ``-c`` / ``--init-command`` / ``--command`` values out of *args*.
 
     Other fish flags that take a value (``-d CATEGORIES``,
     ``-D N``, ``-f FEATURES`` and their long forms (``-o`` is left to the shared shell walk)) are dropped with their
     value, so that value is not mistaken for a script path. A short cluster
-    such as ``-iC`` or ``-iCcmd`` is split at its first value letter.
+    such as ``-iC``, ``-iCcmd`` or ``-cCMD`` is split at its first value letter;
+    the letters before it are boolean flags and carry nothing to scan.
     """
     inits: List[str] = []
     rest: List[str] = []
@@ -864,6 +939,9 @@ def _fish_init_commands(args: List[str]) -> tuple:
         elif tok.startswith("--init-command="):
             inits.append(tok.split("=", 1)[1])
             i += 1
+        elif tok.startswith("--command="):
+            inits.append(tok.split("=", 1)[1])
+            i += 1
         elif tok.startswith("--"):
             if tok in _FISH_VALUE_LONG and i + 1 < n:
                 i += 2
@@ -878,10 +956,8 @@ def _fish_init_commands(args: List[str]) -> tuple:
                 continue
             attached = tok[k + 1 :]
             value = attached if attached else (args[i + 1] if i + 1 < n else "")
-            if tok[k] == "C" and value:
+            if tok[k] in "Cc" and value:
                 inits.append(value)
-            if k > 1:
-                rest.append(tok[:k])
             i += 1 if attached else 2
         else:
             rest.append(tok)
@@ -959,7 +1035,7 @@ def _check_tokens(
         # bun -e (and similar) is an interpreter, not a package-manager subcommand.
 
     if _AWK_PROGRAM.match(program):
-        return _check_awk(args)
+        return _check_awk(args, None, full)
 
     if _INTERPRETER.match(program):
         # jruby takes ruby's flags and code, so check it as ruby.
@@ -980,6 +1056,26 @@ _LUA_SPAWN = re.compile(r"(?i)(?:os\.execute|io\.popen)")
 _AWK_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bpopen\b)")
 
 
+def _paren_end(code: str, pos: int) -> int:
+    """Index of the ``)`` closing the import list at *pos*; ``#`` comments are skipped.
+
+    One pass: *close* is searched again only after the scan passes it.
+    """
+    n = len(code)
+    close = code.find(")", pos)
+    while close >= 0:
+        hash_at = code.find("#", pos, close)
+        if hash_at < 0:
+            return close
+        eol = code.find("\n", hash_at)
+        if eol < 0:
+            return n
+        pos = eol
+        if close < pos:
+            close = code.find(")", pos)
+    return n
+
+
 def _import_names(code: str, start: int) -> tuple:
     """Names in the tail of a ``from X import ...`` statement, and where it ends.
 
@@ -992,8 +1088,7 @@ def _import_names(code: str, start: int) -> tuple:
     while pos < len(code) and code[pos] in " \t":
         pos += 1
     if pos < len(code) and code[pos] == "(":
-        end = code.find(")", pos)
-        end = end if end >= 0 else len(code)
+        end = _paren_end(code, pos)
     else:
         end = _PY_IMPORT_TAIL.match(code, pos).end()
     return _PY_NAMES.findall(code[pos:end]), max(end, start + 1)
@@ -1035,6 +1130,8 @@ def _python_alias_spawn(code: str) -> bool:
 def _code_looks_like_network(code: str, program: str = "") -> bool:
     if _NETWORK_CODE.search(code) or _ASYNCIO_CONNECT.search(code):
         return True
+    if program in ("rscript", "r") and _R_NETWORK.search(code):
+        return True
     if _SPAWN_CALL.search(code) and _SPAWN_TOOL.search(code):
         return True
     if program.startswith(("python", "pypy")) and _SPAWN_TOOL.search(code) and (
@@ -1053,7 +1150,7 @@ def _code_looks_like_network(code: str, program: str = "") -> bool:
         return True
     if program.startswith("lua") and _LUA_SPAWN.search(code):
         return True
-    if program == "rscript" and _R_SPAWN.search(code):
+    if program in ("rscript", "r") and _R_SPAWN.search(code):
         return True
     return False
 
@@ -1111,69 +1208,227 @@ _AWK_LONG_VALUE = frozenset({
     "--assign", "--field-separator", "--file", "--include", "--load",
     "--source", "--exec",
 })
-# Awk programs, read in one linear pass over the string literals.
+# Awk programs are read by one linear lexer (_awk_lex) that tracks string
+# literals, regex literals and escapes together, so a quote inside /regex/ never
+# shifts the string pairing and an unterminated string costs one pass.
 #   print | "curl x"            "curl x" | getline        print |& "/inet/tcp/0/h/80"
 #   cmd = "curl x"; cmd | getline        print | cmd
 #   -v cmd=curl ... print | cmd         print | "sh"   (with a tool named in the program)
-_AWK_STRING = re.compile(r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"')
-_AWK_GETLINE = re.compile(r"\s*\|&?\s*getline\b")
 _STDIN_PATHS = frozenset({"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"})
 _AWK_PROGRAM = re.compile(r"^(?:[gmn]?awk|original-awk)(?:-[0-9.]+)?$")
 
+_K_STR, _K_RE, _K_WORD, _K_PIPE, _K_EQ, _K_OTHER = range(6)
+_AWK_SPACE = re.compile(r"[ \t\r\n]+")
+_AWK_WORD = re.compile(r"[0-9][0-9A-Za-z_.]*|[A-Za-z_][A-Za-z0-9_]*")
+_AWK_STR_BODY = re.compile(r'[^"\\\n]*')
+_AWK_RE_BODY = re.compile(r"[^/\\\n\[]*")
+_AWK_BRACKET_BODY = re.compile(r"[^\]\\\n]*")
+# After these words a ``/`` starts a regex; after any other word it divides.
+_AWK_REGEX_AFTER = frozenset({"print", "printf", "return", "else", "do", "in", "if", "while", "for"})
+_AWK_CONTROL = frozenset({"if", "while", "for"})
+_SLASH_DIVIDES, _SLASH_REGEX, _SLASH_UNSURE = range(3)
 
-def _awk_pipe_before(script: str, pos: int) -> bool:
-    """True when the previous non-blank text before *pos* is ``|`` or ``|&``."""
-    j = pos - 1
-    while j >= 0 and script[j] in " \t\r\n":
-        j -= 1
-    if j >= 0 and script[j] == "&":
-        j -= 1
-    return j >= 0 and script[j] == "|" and not (j > 0 and script[j - 1] == "|")
+
+def _awk_lex(script: str):
+    """One pass over an awk program. Returns ``(tokens, uncertain)``.
+
+    Tokens are ``(kind, start, end)``. A ``/`` is a regex after nothing, an
+    operator, ``{ } ; ( ,`` or a keyword such as ``print``, and a division after
+    a name, number, string, ``)`` or ``]``. When the lexer cannot tell (``x++ /
+    y``), a regex with ``/`` inside brackets, an unterminated string or regex,
+    or a string that runs into a newline, it sets *uncertain* so the caller
+    can fail closed.
+    """
+    toks: List[tuple] = []
+    uncertain = False
+    n = len(script)
+    i = 0
+    mode = _SLASH_REGEX
+    parens: List[bool] = []
+    control_next = False
+    while i < n:
+        c = script[i]
+        if c in " \t\r\n":
+            i = _AWK_SPACE.match(script, i).end()
+            continue
+        if c == "#":
+            j = script.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        start = i
+        if c == '"':
+            j = i + 1
+            while True:
+                j = _AWK_STR_BODY.match(script, j).end()
+                if j >= n:
+                    uncertain = True
+                    j = n
+                    break
+                ch = script[j]
+                if ch == '"':
+                    j += 1
+                    break
+                if ch == "\\":
+                    j += 2
+                    continue
+                uncertain = True  # a newline inside a string literal
+                break
+            i = min(j, n)
+            toks.append((_K_STR, start, i))
+            mode = _SLASH_DIVIDES
+            control_next = False
+            continue
+        if c == "/" and mode == _SLASH_UNSURE:
+            uncertain = True  # ``x++ / y`` or ``++ /re/``: read it as division, flag it
+        if c == "/" and mode == _SLASH_REGEX:
+            j = i + 1
+            terminated = False
+            while not terminated:
+                j = _AWK_RE_BODY.match(script, j).end()
+                if j >= n:
+                    j = n
+                    break
+                ch = script[j]
+                if ch == "/":
+                    j += 1
+                    terminated = True
+                elif ch == "\\":
+                    j += 2
+                elif ch == "[":
+                    bracket = j
+                    j += 1
+                    if j < n and script[j] == "^":
+                        j += 1
+                    if j < n and script[j] == "]":
+                        j += 1
+                    while True:
+                        j = _AWK_BRACKET_BODY.match(script, j).end()
+                        if j >= n:
+                            break
+                        if script[j] == "]":
+                            j += 1
+                            break
+                        if script[j] == "\\":
+                            j += 2
+                            continue
+                        break  # newline inside brackets
+                    if j >= n or script[j - 1] != "]" or script.find("/", bracket, j) >= 0:
+                        uncertain = True
+                else:
+                    break  # newline inside a regex
+            if not terminated:
+                uncertain = True
+            i = min(j, n)
+            toks.append((_K_RE, start, i))
+            mode = _SLASH_DIVIDES
+            control_next = False
+            continue
+        word = _AWK_WORD.match(script, i)
+        if word:
+            i = word.end()
+            text = word.group()
+            toks.append((_K_WORD, start, i))
+            mode = _SLASH_REGEX if text in _AWK_REGEX_AFTER else _SLASH_DIVIDES
+            control_next = text in _AWK_CONTROL
+            continue
+        nxt = script[i + 1] if i + 1 < n else ""
+        i += 1
+        kind = _K_OTHER
+        mode = _SLASH_REGEX
+        if c == "|":
+            if nxt == "|":
+                i += 1
+            else:
+                kind = _K_PIPE
+                if nxt == "&":
+                    i += 1
+        elif c == "(":
+            parens.append(control_next)
+        elif c == ")":
+            mode = _SLASH_REGEX if (parens.pop() if parens else False) else _SLASH_DIVIDES
+        elif c == "]":
+            mode = _SLASH_DIVIDES
+        elif c in "+-" and nxt == c:
+            i += 1
+            mode = _SLASH_UNSURE
+        elif c == "=":
+            kind = _K_EQ
+        control_next = False
+        toks.append((kind, start, i))
+    return toks, uncertain
 
 
-def _awk_assigned_name(script: str, pos: int) -> str:
-    """Name in ``name = <pos>`` (not ``==``, ``!=``, ``<=``, ``>=``), else ''."""
-    j = pos - 1
-    while j >= 0 and script[j] in " \t\r\n":
-        j -= 1
-    if j < 0 or script[j] != "=" or (j > 0 and script[j - 1] in "=!<>"):
-        return ""
-    j -= 1
-    while j >= 0 and script[j] in " \t\r\n":
-        j -= 1
-    end = j + 1
-    while j >= 0 and (script[j].isalnum() or script[j] == "_"):
-        j -= 1
-    return script[j + 1 : end]
+def _awk_pipe_target_runs_code(text: str) -> bool:
+    """True when a piped awk command string is a shell or interpreter reading stdin."""
+    toks = _tokens(text)
+    if _stage_is_bare_shell(toks, 1, [0]):
+        return True
+    return _stage_is_stdin_interpreter(toks, 1, [0])
+
+
+def _stage_is_stdin_interpreter(toks: List[str], depth: int, budget: List[int]) -> bool:
+    """``python3``, ``env python3 -``, ``busybox perl``: an interpreter that reads stdin."""
+    if not toks or depth > _MAX_DEPTH:
+        return False
+    program = _program_name(toks[0])
+    if _INTERPRETER.match(program):
+        return not [tok for tok in toks[1:] if not tok.startswith("-")]
+    if program not in _WRAPPERS:
+        return False
+    candidates, _, _ = _wrapper_targets(program, toks[1:], budget)
+    return any(_stage_is_stdin_interpreter(c, depth + 1, budget) for c in candidates)
 
 
 def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
     tool_anywhere = bool(_SPAWN_TOOL.search(script)) or "/inet/" in script
     if not tool_anywhere and not cmd_vars:
         return False
+    toks, uncertain = _awk_lex(script)
     cmd_vars = set(cmd_vars)
-    for lit in _AWK_STRING.finditer(script):
-        body = lit.group()
+    count = len(toks)
+
+    def is_getline(index: int) -> bool:
+        kind, s, e = toks[index]
+        return kind == _K_WORD and script[s:e] == "getline"
+
+    def piped_to(index: int) -> bool:
+        return index > 0 and toks[index - 1][0] == _K_PIPE
+
+    def piped_from(index: int) -> bool:
+        return (
+            index + 2 < count
+            and toks[index + 1][0] == _K_PIPE
+            and is_getline(index + 2)
+        )
+
+    for idx, (kind, s, e) in enumerate(toks):
+        if kind != _K_STR:
+            continue
+        body = script[s:e]
         tool_in = bool(_SPAWN_TOOL.search(body)) or "/inet/" in body
-        if tool_in:
-            name = _awk_assigned_name(script, lit.start())
-            if name:
-                cmd_vars.add(name)
-        if not (_awk_pipe_before(script, lit.start()) or _AWK_GETLINE.match(script, lit.end())):
+        if (
+            tool_in
+            and idx >= 2
+            and toks[idx - 1][0] == _K_EQ
+            and toks[idx - 2][0] == _K_WORD
+        ):
+            cmd_vars.add(script[toks[idx - 2][1] : toks[idx - 2][2]])
+        if not (piped_to(idx) or piped_from(idx)):
             continue
         if tool_in:
             return True
-        words = body.strip('"').split()
-        if tool_anywhere and words and _program_name(words[0]) in _SHELLS:
+        if tool_anywhere and _awk_pipe_target_runs_code(body.strip('"')):
             return True
     if cmd_vars:
-        for word in _WORD.finditer(script):
-            if word.group() in cmd_vars and (
-                _awk_pipe_before(script, word.start())
-                or _AWK_GETLINE.match(script, word.end())
+        for idx, (kind, s, e) in enumerate(toks):
+            if kind == _K_WORD and script[s:e] in cmd_vars and (
+                piped_to(idx) or piped_from(idx)
             ):
                 return True
-    return False
+    # The lexer could not classify the program cleanly: block whenever a tool
+    # name and a pipe or getline both appear anywhere in it.
+    # The check reads the raw text because an unclassified region may hide tokens.
+    return uncertain and ("|" in script or "getline" in script)
 
 
 def _awk_parse(args: List[str]) -> tuple:
@@ -1226,7 +1481,9 @@ def _awk_parse(args: List[str]) -> tuple:
     return scripts, assigns, stdin_program
 
 
-def _check_awk(args: List[str], extra_scripts: Optional[List[str]] = None) -> Optional[str]:
+def _check_awk(
+    args: List[str], extra_scripts: Optional[List[str]] = None, full: str = ""
+) -> Optional[str]:
     """Scan an awk program for a spawn of a network tool.
 
     Flags that take a value (``-v a=1``, ``-F :``, ``-f prog``, ``-i inplace``,
@@ -1236,8 +1493,19 @@ def _check_awk(args: List[str], extra_scripts: Optional[List[str]] = None) -> Op
     (``-v c=curl 'BEGIN{system(c)}'``, ``-v c=curl '...print | c'``).
     *extra_scripts* are program texts that arrive on stdin (``-f -``).
     """
-    scripts, assigns, _ = _awk_parse(args)
+    scripts, assigns, stdin_program = _awk_parse(args)
     scripts = scripts + list(extra_scripts or [])
+    if stdin_program:
+        # ``awk -f /dev/stdin <<< 'BEGIN{...}'`` and ``<<EOF`` heredocs: the
+        # program text sits in the command itself. A heredoc body is scanned as
+        # the whole command text (an over-approximation).
+        for idx, tok in enumerate(args):
+            if tok == "<<<" and idx + 1 < len(args):
+                scripts.append(args[idx + 1])
+            elif tok.startswith("<<<"):
+                scripts.append(tok[3:])
+            elif tok.startswith("<<") and not tok.startswith("<<<") and full:
+                scripts.append(full)
     cmd_vars = set()
     for value in assigns:
         name, sep, text = value.partition("=")
@@ -1355,6 +1623,8 @@ def network_text_match(
         return None
     if depth > _MAX_DEPTH:
         return "wrapper-parse-limit"
+    if len(command) > _MAX_COMMAND_CHARS:
+        return "command-too-long"
     if _budget is None:
         _budget = [0]
     if _DEV_NET.search(command):
@@ -1438,6 +1708,13 @@ def network_command_reason(command: str) -> Optional[str]:
         hit = network_text_match(command)
     except Exception:
         hit = "guard-error"
+    if hit == "command-too-long":
+        return (
+            f"ghost-run: blocked a {len(command)}-character shell command while Ghost "
+            f"Mode is on (the network guard analyzes at most {_MAX_COMMAND_CHARS} "
+            "characters; split the command or turn Ghost Mode off): "
+            f"{command[:120]!r}..."
+        )
     if hit:
         return (
             "ghost-run: blocked network-touching shell command while Ghost Mode "

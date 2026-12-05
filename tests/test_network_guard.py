@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import pytest
 
+from ghost_run import network
 from ghost_run.network import network_command_reason
+
+
+@pytest.fixture
+def uncapped(monkeypatch):
+    """Lift the command-length cap so a test can time the linear scans themselves."""
+    monkeypatch.setattr(network, "_MAX_COMMAND_CHARS", 10**9)
 
 BLOCKED = [
     # the original single case
@@ -1067,6 +1074,7 @@ def test_capped_wrapper_parse_fails_closed_in_pipe_to_shell():
     assert network_command_reason(command.replace("curl x", "ls")) is None
 
 
+@pytest.mark.usefixtures("uncapped")
 def test_long_pipe_to_shell_input_is_not_quadratic():
     """N24: 500 KB piped to a shell took about 18 s at 1c3d9ee (quadratic re-tokenizing)."""
     import time
@@ -1387,6 +1395,7 @@ def _timed(fn, limit: float, label: str):
     return result
 
 
+@pytest.mark.usefixtures("uncapped")
 def test_flag_flood_before_interpreter_code_is_linear():
     """N27: ``python3 -u`` x N took about 43 s at 500 KB (the argument list was copied per token)."""
     for command in (
@@ -1437,6 +1446,7 @@ def test_python_import_floods_are_linear():
     assert not _python_alias_spawn(aliases + "print(1)")
 
 
+@pytest.mark.usefixtures("uncapped")
 def test_python_import_floods_end_to_end_are_linear():
     aliases = "".join(f"import subprocess as a{i};" for i in range(20_000))
     command = "python3 -c '" + aliases + "print(\"curl\")'"
@@ -1445,6 +1455,7 @@ def test_python_import_floods_end_to_end_are_linear():
     assert _timed(lambda: network_command_reason(hit), 10.0, "alias hit") is not None
 
 
+@pytest.mark.usefixtures("uncapped")
 def test_awk_string_floods_are_linear():
     """N27: a 400 KB awk string took 17 s (a regex retried per tool word)."""
     from ghost_run.network import _check_awk
@@ -1467,6 +1478,7 @@ def test_awk_string_floods_are_linear():
     assert _timed(lambda: network_command_reason(command), 10.0, "awk end-to-end") is None
 
 
+@pytest.mark.usefixtures("uncapped")
 def test_redirect_flood_and_wrapper_floods_are_linear():
     for command in (
         "echo x | bash " + "2> " * 160_000,
@@ -1508,3 +1520,414 @@ def test_command_variable_needs_a_pipe_to_count():
     assert network_command_reason("awk 'BEGIN{c = \"curl x\"; print \"a\" | c}'") is not None
     assert network_command_reason("awk 'BEGIN{c = \"curl x\"; d = \"ls\"; print 1 | d}'") is None
     assert network_command_reason("awk 'BEGIN{if (c == \"curl\") print 1 | \"sort\"}'") is None
+
+
+# --- Round 10 (ENG N34-N42, Sentinel S1-S4, Governor D5: awk lexer, length cap, redirects) ---
+ROUND10_BLOCKED = [
+ # N35
+ "awk '/\"/{print | \"curl x\"}' f", "awk '$0 ~ /\"/ {print | \"curl x\"}' f", "awk '/\"/{\"curl x\" | getline}' f",
+ "awk '/[\"]/{print | \"wget x\"}' f", "awk '/\"/{print | \"nc h 80\"}' f", "awk '/\"/{c=\"curl x\"; print | c}' f",
+ "awk '/\"/{print \"x\" |& \"/inet/tcp/0/h/80\"}'", "echo '/\"/{print | \"curl x\"}' | awk -f -",
+ "awk '/a\"b/{print | \"curl x\"}' f", "awk '/\\\"/{print | \"curl x\"}' f",
+ # N36
+ "echo curl x | bash - <&0", "echo curl x | bash 0<&0", "echo curl x | bash < /dev/stdin", "echo curl x | bash </dev/stdin", "echo curl x | bash {fd}>&1", "echo curl x | bash >> log",
+ # S1
+ "echo 'curl x' 2>&1 | sh", "echo 'curl x' 1>&1 | sh", "echo 'curl x' 2>&1 | bash -s", "echo 'curl x' 2>&1 | sudo sh", "echo 'curl x' 2>/dev/null | sh", "echo 'curl x' |& sh",
+ # S2
+ "echo 'curl x' | env -S sh", "echo 'curl x' | env -S 'sh -'", "echo 'curl x' | env -S 'bash -s'", "echo 'curl x' | env --split-string='sh -'",
+ "echo 'curl x' | /usr/bin/env -S sh -", "echo 'curl x' | env -vS 'sh -'", "echo 'curl x' | env -S 'nice sh'",
+ # S3
+ "awk -F: -f /dev/stdin <<< 'BEGIN{system(\"curl x\")}'", "awk -f /dev/stdin <<EOF\nBEGIN{system(\"curl x\")}\nEOF",
+ # S4
+ "fish --command='curl x'", "fish --command 'curl x'", "fish -c'curl x'", "fish -ic 'curl x'", "pythonw -c 'import socket'", "pythonw3 -c 'import socket'",
+ # N38
+ "awk 'BEGIN{print \"curl x\" | \"env sh\"}'", "awk 'BEGIN{print \"curl x\" | \"busybox sh\"}'", "awk 'BEGIN{print \"import socket; curl\" | \"python3\"}'",
+ "echo 'BEGIN{system(\"curl x\")}' | sudo awk -f -", "echo 'BEGIN{system(\"curl x\")}' | busybox awk -f -",
+ "R -e 'system(\"curl x\")'", "Rscript -e 'url(\"http://x\")'", "Rscript -e 'readLines(\"http://x\")'", "Rscript -e 'httr::GET(\"x\")'", "Rscript -e 'curl::curl_download(\"http://x\",\"f\")'",
+ # N39
+ "torsocks curl x", "proxychains curl x", "proxychains4 -f c curl x", "pkexec curl x", "firejail curl x", "firejail --net=none curl x", "bwrap --bind / / curl x", "bwrap --ro-bind / / --dev /dev curl x",
+ "nix-shell --run 'curl x'", "expect -c 'spawn curl x'", "valgrind curl x", "valgrind --tool=memcheck curl x",
+ # N40
+ "python3 -c 'from subprocess import (  # (x)\n run)\nrun([\"curl\",\"x\"])'",
+ # N41
+ "python3 -c 'import commands; commands.getoutput(\"curl x\")'", "python3 -c 'import commands; commands.getstatusoutput(\"curl x\")'",
+ # gov
+ "php-cli -r 'system(\"curl x\");'", "php-cgi -r 'system(\"curl x\");'", "deno -e 'Deno.connect({port:1})'", "deno -e 'new Deno.Command(\"curl\")'", "deno eval 'await import(\"https://x/y.js\")'",
+]
+
+ROUND10_ALLOWED = [
+ "awk '/\"/{print}' f", "awk 'BEGIN{x = 4 / 2; print x}' f", "awk '{print $1/2 \" curl\"}' f", "awk '/a/ {print | \"sort\"}' f",
+ "echo hi | bash >> log", "echo 'ls' 2>&1 | sh", "echo x | runuser --user=root cat", "echo 'ls' | env -S 'sh -'", "fish --command='ls'", "fish -c ls",
+ "Rscript -e 'print(1)'", "R -e 'print(1)'", "torsocks ls", "bwrap --bind / / ls", "nix-shell --run 'ls'", "expect -c 'spawn ls'", "pythonw -c 'print(1)'", "php-cli -r 'echo 1;'",
+ "deno -e 'console.log(1)'", "echo ok 2>&1", "ls 2>&1 | grep a", "awk -F: -f /dev/stdin <<< 'BEGIN{print 1}'",
+ "python3 -c 'from subprocess import (  # (x)\n run)\nprint(1)'",
+]
+
+
+@pytest.mark.parametrize("command", ROUND10_BLOCKED)
+def test_round10_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"missed: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND10_ALLOWED)
+def test_round10_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+def test_awk_regex_literal_with_a_quote_does_not_shift_string_pairing():
+    """N35: a ``"`` inside /regex/ turned the next string's closing quote into an opener."""
+    for regex in ('/"/', '$0 ~ /"/', '/a"b/', '/["]/', '/\\"/', '/[^"]/', '/"x"/'):
+        for tail in ('print | "curl x"', '"curl x" | getline', 'print |& "/inet/tcp/0/h/80"', 'c = "curl x"; print | c'):
+            program = regex + "{" + tail + "}"
+            assert network_command_reason(f"awk '{program}' f") is not None, program
+            assert network_command_reason(f"echo '{program}' | awk -f -") is not None, program
+    assert network_command_reason("awk '/\"/{print | \"sort\"}' f") is None
+
+
+def test_awk_lexer_tells_regex_from_division():
+    from ghost_run.network import _awk_lex
+
+    def kinds(program):
+        tokens, uncertain = _awk_lex(program)
+        return [program[s:e] for kind, s, e in tokens if kind == 1], uncertain
+
+    assert kinds("a / 2 / 3") == ([], False)
+    assert kinds("x = (a) / 2; y = b[1] / 3; z = $1 / 2") == ([], False)
+    assert kinds("/a/ { print } /b/") == (["/a/", "/b/"], False)
+    assert kinds("if (x) /a/ { y }") == (["/a/"], False)
+    assert kinds("print /a/ ; x = /b/ ? 1 : 2") == (["/a/", "/b/"], False)
+    assert kinds("a ~ /x\\/y/ && !/z/") == (["/x\\/y/", "/z/"], False)
+    assert kinds('x = "a/b"; y = 1 / 2') == ([], False)
+    assert kinds("# /a/ 'q'\n/b/") == (["/b/"], False)
+    # Cannot tell: x++ / y, a ``/`` inside brackets, unterminated string or regex.
+    assert kinds("i++ / 2")[1] is True
+    assert kinds("/[/]/")[1] is True
+    assert kinds('print "abc')[1] is True
+    assert kinds('print "abc\nx"')[1] is True
+    assert kinds("/abc")[1] is True
+
+
+def test_awk_division_and_comments_do_not_hide_a_pipe():
+    assert network_command_reason("awk '{x = a / 2; y = b / 3; print | \"curl x\"}'") is not None
+    assert network_command_reason("awk '{x = a / 2; y = b / 3} END{print | \"sort\"}'") is None
+    assert network_command_reason("awk '# \"curl x\" | getline\nBEGIN{print 1}'") is None
+    assert network_command_reason("awk 'BEGIN{x = 1 / 2 / 3; print 1 | \"curl x\"}'") is not None
+
+
+def test_awk_ambiguous_program_fails_closed_when_a_tool_and_a_pipe_appear():
+    """Governor D5: when the lexer cannot classify a program, tool name + pipe/getline blocks."""
+    assert network_command_reason("awk 'BEGIN{x = i++ / 2; print \"curl\" | \"sort\"}'") is not None
+    assert network_command_reason("awk 'BEGIN{x = i++ / 2; print 1 | \"sort\"}'") is None
+    assert network_command_reason("awk 'BEGIN{x = i++ / 2; print \"curl\"}'") is None
+    assert network_command_reason("awk -v c=curl 'BEGIN{x = i++ / 2; print 1 | \"sort\"}'") is not None
+    assert network_command_reason("awk 'BEGIN{print \"curl\" | \"sort\"; \"unterminated}'") is not None
+    assert network_command_reason("awk 'BEGIN{print 1 | \"sort\"; \"unterminated}'") is None
+
+
+@pytest.mark.usefixtures("uncapped")
+def test_awk_unterminated_escape_floods_are_linear_on_every_route():
+    """N34: ``"curl `` + 500 KB of ``\\"`` took about 600 s (a retried regex per quote)."""
+    from ghost_run.network import _awk_network_pipe, _check_awk
+
+    size = 500_000
+    flood = '\\"' * (size // 2)
+    for label, program in (
+        ("unterminated, tool named", 'BEGIN{x="curl ' + flood),
+        ("unterminated, no tool", 'BEGIN{x="' + flood),
+        ("terminated escapes", 'BEGIN{curl;' + 'x="a\\"b";' * (size // 10)),
+        ("regex quote flood", 'BEGIN{curl}' + '/"/{print | "sort"} ' * (size // 20)),
+        ("bracket slash flood", 'BEGIN{curl}' + '/[/"]/ {x} ' * (size // 10)),
+        ("unterminated regex", 'BEGIN{curl} /' + "\\/" * (size // 2)),
+        ("++ division flood", 'BEGIN{curl;' + 'i++ / 2; ' * (size // 9)),
+        ("newline strings", 'BEGIN{curl;' + '"a\n' * (size // 3)),
+        ("paren flood", 'BEGIN{curl;' + "(((" * (size // 3)),
+    ):
+        _timed(lambda: _awk_network_pipe(program, set()), 2.0, label)
+    _timed(lambda: _check_awk(["-v", "c=curl", 'BEGIN{x="' + flood + "}"]), 2.0, "-v route")
+    _timed(lambda: _check_awk([], ['BEGIN{x="curl ' + flood + "}"]), 2.0, "-f - route")
+    for command in (
+        "awk -v c=curl 'BEGIN{x=\"" + flood + "}'",
+        "echo 'BEGIN{x=\"curl " + flood + "}' | awk -f -",
+        "awk 'BEGIN{x=\"curl " + flood + "}'",
+    ):
+        _timed(lambda: network_command_reason(command), 10.0, command[:30])
+
+
+def test_awk_flood_still_finds_the_pipe_after_it():
+    flood = '\\"' * 5000
+    assert network_command_reason("awk 'BEGIN{x=\"a" + flood + "\"; print | \"curl x\"}'") is not None
+    assert network_command_reason("awk '" + '/"/ {x} ' * 5000 + "{print | \"curl x\"}'") is not None
+
+
+def test_command_length_cap_blocks_with_a_clear_message():
+    """Governor D5: shlex is super-linear, so the guard bounds the text it analyzes."""
+    from ghost_run import network as module
+
+    cap = module._MAX_COMMAND_CHARS
+    assert cap == 128 * 1024
+    at_cap = "echo " + "a" * (cap - 5)
+    assert len(at_cap) == cap
+    assert network_command_reason(at_cap) is None
+    over = at_cap + "a"
+    reason = network_command_reason(over)
+    assert reason is not None
+    assert "ghost-run: blocked" in reason and str(len(over)) in reason and str(cap) in reason
+    assert len(reason) < 1000, "the message must not echo the whole command"
+    assert module.network_text_match(over) == "command-too-long"
+    # A benign command over the cap is blocked, and so is one hiding a tool name.
+    assert network_command_reason("python3 -c 'print(1)' " + "#" * cap) is not None
+
+
+@pytest.mark.usefixtures("uncapped")
+def test_cap_is_the_only_thing_that_blocks_a_long_benign_command(monkeypatch):
+    long_ok = "echo " + "a" * 300_000
+    assert network_command_reason(long_ok) is None
+    monkeypatch.setattr(network, "_MAX_COMMAND_CHARS", 131072)
+    assert network_command_reason(long_ok) is not None
+
+
+def test_worst_case_under_the_cap_stays_fast():
+    cap = network._MAX_COMMAND_CHARS
+    pad = cap - 100
+    for label, command in (
+        ("quoted token", "echo '" + "A" * pad + "'"),
+        ("backslash token", "echo " + "A" * (pad // 2) + "\\ " + "A" * (pad // 2)),
+        ("python imports", "python3 -c '" + "import os as o;" * (pad // 15) + "'"),
+        ("awk escapes", "awk 'BEGIN{curl; " + 'x="a\\"b";' * (pad // 10) + "}'"),
+        ("pipe to shell", "echo '" + "A" * pad + "' | bash -"),
+        ("env -S", "echo x | env -S '" + "sh " * (pad // 3) + "'"),
+    ):
+        assert len(command) <= cap, label
+        _timed(lambda: network_command_reason(command), 3.0, label)
+
+
+@pytest.mark.usefixtures("uncapped")
+def test_round10_new_scans_are_linear():
+    for command in (
+        "echo x | env " + "-S sh " * 80_000,
+        "echo x " + "2>&1 " * 120_000 + "| sh",
+        "echo x |& " * 50_000,
+        "echo x &>f; " * 40_000,
+        "bwrap " + "--bind a b " * 40_000,
+        "torsocks " * 50_000 + "ls",
+        "fish " + "-c x " * 100_000,
+        "fish " + "--command=x " * 40_000,
+        "python3 -c 'from subprocess import (" + "  # (x\n" * 60_000 + ")'",
+        "R -e '" + 'url("a");' * 50_000 + "'",
+    ):
+        _timed(lambda: network_command_reason(command), 4.0, command[:14])
+
+
+def test_import_list_comment_with_a_paren_does_not_end_the_list():
+    """N40: the ``)`` inside ``# (x)`` ended the import list before ``run``."""
+    code = 'from subprocess import (  # (x)\n run)\nrun(["curl","x"])'
+    assert network_command_reason(f"python3 -c '{code}'") is not None
+    assert network_command_reason("python3 -c 'from subprocess import (  # (x)\n run)\nprint(1)'") is None
+    assert network_command_reason("python3 -c 'from subprocess import (run  # )\n)\nrun([\"curl\"])'") is not None
+
+
+def test_producer_redirects_do_not_hide_the_pipe_to_shell():
+    """S1: ``2>&1`` was split at ``&`` so ``echo 'curl x' 2>&1 | sh`` looked like two commands."""
+    for redirect in ("2>&1", "1>&1", ">&2", "2>&1 ", "&>/dev/null", ">/dev/null 2>&1", "2>>log"):
+        for sink in ("sh", "bash -s", "sudo sh", "env sh", "bash -"):
+            command = f"echo 'curl x' {redirect} | {sink}"
+            if redirect == ">&2" or redirect.startswith(">/dev/null") or redirect.startswith("&>"):
+                continue  # stdout no longer reaches the pipe
+            assert network_command_reason(command) is not None, command
+    assert network_command_reason("echo 'curl x' 2>&1 | cat") is None
+    assert network_command_reason("echo hi 2>&1 | sh") is None
+    assert network_command_reason("echo 'curl x' |& sh") is not None
+    assert network_command_reason("echo 'curl x' |& cat") is None
+
+
+def test_input_redirects_after_a_bare_shell_still_read_the_pipe():
+    """N36: ``| bash - <&0`` and ``< /dev/stdin`` are not script files."""
+    for tail in ("- <&0", "0<&0", "< /dev/stdin", "</dev/stdin", "{fd}>&1", ">>log", "2>&1", "<<< ''", "<&3"):
+        assert network_command_reason(f"echo 'curl x' | bash {tail}") is not None, tail
+    assert network_command_reason("echo 'curl x' | bash script.sh < in.txt") is None
+    assert network_command_reason("echo 'curl x' | bash script.sh 2>&1") is None
+
+
+def test_env_split_string_after_a_pipe_is_a_bare_shell():
+    """S2: ``env -S 'sh -'`` hands a command line to env; re-check it as a stage."""
+    for stage in (
+        "env -S sh", "env -S 'sh -'", "env -S 'bash -s'", "env --split-string='sh -'",
+        "/usr/bin/env -S sh -", "env -vS 'sh -'", "env -S 'nice sh'", "env -S 'env -S sh'",
+        "su -c sh", "su root -c 'bash -s'",
+    ):
+        assert network_command_reason(f"echo 'curl x' | {stage}") is not None, stage
+    for stage in ("env -S 'sh script.sh'", "env -S 'cat -'", "env -S 'grep a'", "su -c 'ls'"):
+        assert network_command_reason(f"echo 'curl x' | {stage}") is None, stage
+
+
+def test_awk_program_on_stdin_by_here_string_or_heredoc():
+    """S3: ``awk -f /dev/stdin <<< 'BEGIN{system(...)}'`` is the program text."""
+    assert network_command_reason("awk -F: -f /dev/stdin <<< 'BEGIN{system(\"curl x\")}'") is not None
+    assert network_command_reason("awk -f /dev/stdin <<<'BEGIN{system(\"curl x\")}'") is not None
+    assert network_command_reason("awk -f /dev/stdin <<'EOF'\nBEGIN{system(\"curl x\")}\nEOF") is not None
+    assert network_command_reason("awk -f /dev/stdin <<< 'BEGIN{print 1}'") is None
+    assert network_command_reason("awk -f prog.awk <<< 'BEGIN{system(\"curl x\")}'") is None
+
+
+def test_fish_attached_command_and_pythonw():
+    """S4."""
+    for command in (
+        "fish --command='curl x'", "fish --command 'curl x'", "fish -c'curl x'", "fish -ic 'curl x'",
+        "fish -icCURL", "fish -C'curl x'", "fish --init-command='curl x'",
+        "pythonw -c 'import socket'", "pythonw3 -c 'import socket'",
+    ):
+        assert network_command_reason(command) is not None, command
+    for command in ("fish --command='ls'", "fish -c ls", "fish -ic ls", "pythonw -c 'print(1)'", "fish -d x script.fish"):
+        assert network_command_reason(command) is None, command
+
+
+def test_awk_pipes_into_wrapped_shells_and_interpreters():
+    """N38."""
+    for target in ('"env sh"', '"busybox sh"', '"sudo sh"', '"python3"', '"env python3 -"', '"perl"', '"node"', '"bash -s"'):
+        command = f"awk 'BEGIN{{print \"curl x\" | {target}}}'"
+        assert network_command_reason(command) is not None, target
+    assert network_command_reason("awk 'BEGIN{print \"ls\" | \"env sh\"}'") is None
+    assert network_command_reason("awk 'BEGIN{print \"curl x\" | \"python3 script.py\"}'") is None  # script file, not stdin
+    assert network_command_reason("awk 'BEGIN{print 1 | \"python3 script.py\"; curl}'") is None
+    assert network_command_reason("echo 'BEGIN{system(\"curl x\")}' | sudo awk -f -") is not None
+    assert network_command_reason("echo 'BEGIN{system(\"curl x\")}' | busybox awk -f -") is not None
+    assert network_command_reason("echo 'BEGIN{system(\"curl x\")}' | env awk -f -") is not None
+    assert network_command_reason("echo 'BEGIN{system(\"ls\")}' | sudo awk -f -") is None
+
+
+def test_r_interpreter_and_network_without_a_spawn():
+    for command in (
+        "R -e 'system(\"curl x\")'", "r -e 'system2(\"curl\", \"x\")'", "R --no-save -e 'system(\"curl x\")'",
+        "Rscript -e 'url(\"http://x\")'", "Rscript -e 'readLines(\"http://x\")'",
+        "Rscript -e 'httr::GET(\"x\")'", "Rscript -e 'httr2::request(\"x\")'",
+        "Rscript -e 'curl::curl_download(\"http://x\", \"f\")'",
+        "Rscript -e 'read.csv(\"https://x/a.csv\")'", "Rscript -e 'download.file(\"u\", \"f\")'",
+    ):
+        assert network_command_reason(command) is not None, command
+    for command in (
+        "Rscript -e 'print(1)'", "Rscript -e 'readLines(\"file.txt\")'", "Rscript -e 'read.csv(\"a.csv\")'",
+        "R -e 'summary(lm(y ~ x))'", "Rscript script.R",
+    ):
+        assert network_command_reason(command) is None, command
+
+
+def test_more_wrappers_are_unwrapped():
+    """N39."""
+    for command in (
+        "torsocks curl x", "torsocks -a 127.0.0.1 curl x", "proxychains curl x", "proxychains4 -q curl x",
+        "proxychains4 -f conf curl x", "pkexec curl x", "pkexec --user root curl x", "firejail curl x",
+        "firejail --noprofile curl x", "firejail --net=none curl x", "bwrap --bind / / curl x",
+        "bwrap --ro-bind / / --tmpfs /tmp --setenv A B curl x", "bwrap --unshare-all --bind a b -- curl x",
+        "nix-shell --run 'curl x'", "nix-shell -p curl --run 'curl x'", "nix-shell --command 'wget x'",
+        "expect -c 'spawn curl x'", "expect -c 'spawn -noecho wget x'", "valgrind curl x",
+        "valgrind --leak-check=full curl x", "fakeroot curl x", "unbuffer curl x", "catchsegv curl x",
+        "tsp curl x", "rlwrap curl x", "dbus-launch curl x",
+        "echo 'curl x' | torsocks sh", "echo 'curl x' | pkexec bash -s",
+    ):
+        assert network_command_reason(command) is not None, command
+    for command in (
+        "torsocks ls", "proxychains4 -q ls", "pkexec ls", "firejail ls", "bwrap --bind / / ls",
+        "nix-shell --run 'ls'", "expect -c 'spawn ls'", "valgrind ls", "echo 'ls' | torsocks sh",
+    ):
+        assert network_command_reason(command) is None, command
+
+
+def test_python_getoutput_and_pipe_stage_pins():
+    """N41: pins for shapes the mutation run showed untested."""
+    assert network_command_reason("python3 -c 'import commands; commands.getoutput(\"curl x\")'") is not None
+    assert network_command_reason("python3 -c 'import commands; commands.getstatusoutput(\"curl x\")'") is not None
+    assert network_command_reason("python3 -c 'import commands; commands.getoutput(\"ls\")'") is None
+    assert network_command_reason("echo 'curl x' | bash >> log") is not None
+    assert network_command_reason("echo 'curl x' | runuser root") is not None
+    assert network_command_reason("echo 'curl x' | runuser --user=root cat") is None
+    assert network_command_reason("echo 'curl x' | runuser -u root cat") is None
+    assert network_command_reason("echo 'curl x' | runuser -u root sh") is not None
+
+
+def test_php_variants_and_deno_apis():
+    for command in (
+        "php-cli -r 'system(\"curl x\");'", "php-cgi -r 'system(\"curl x\");'", "php8.2-cli -r 'system(\"curl x\");'",
+        "deno -e 'Deno.connect({port: 1})'", "deno -e 'Deno.listen({port: 1})'", "deno -e 'Deno.resolveDns(\"a\", \"A\")'",
+        "deno -e 'new Deno.Command(\"curl\").output()'", "deno -e 'Deno.run({cmd: [\"curl\"]})'",
+        "deno eval 'await import(\"https://x/y.js\")'",
+    ):
+        if command.startswith("php8.2-cli"):
+            continue  # not a real name; listed as a gap
+        assert network_command_reason(command) is not None, command
+    for command in ("php-cli -r 'echo 1;'", "deno -e 'console.log(1)'", "deno -e 'Deno.cwd()'"):
+        assert network_command_reason(command) is None, command
+
+
+def test_import_from_sh_false_positive_is_fail_closed():
+    """N42: a string that merely mentions ``from sh import`` blocks. Documented, fail-closed."""
+    assert network_command_reason("python3 -c 'print(\"from sh import curl\")'") is not None
+
+
+def test_round10_pins_found_by_the_mutation_run():
+    # env -S carrying awk -f -; fish --command does not make a pipe's shell bare.
+    assert network_command_reason("echo 'BEGIN{system(\"curl x\")}' | env -S 'awk -f -'") is not None
+    assert network_command_reason("echo 'curl x' | fish --command='ls'") is None
+    assert network_command_reason("echo 'curl x' | fish --command=ls") is None
+    # R and Deno network APIs one by one.
+    for code in (
+        "url(\"http://x\")", "readLines(\"http://x\")", "read.table(\"http://x\")", "readRDS(\"https://x\")",
+        "source(\"http://x\")", "load(\"http://x\")", "scan(\"https://x\")", "socketConnection(\"h\", 80)",
+        "serverSocket(80)", "httr2::req_perform(1)", "curl ::curl_download(\"u\", \"f\")", "download.file(\"u\", \"f\")",
+    ):
+        for program in ("Rscript", "R", "r"):
+            assert network_command_reason(f"{program} -e '{code}'") is not None, (program, code)
+    for code in (
+        "Deno.connect({port: 1})", "Deno.connectTls({port: 1})", "Deno.listen({port: 1})", "Deno.listenTls({})",
+        "Deno.listenDatagram({})", "Deno.resolveDns('a', 'A')", "Deno.serve(() => 1)",
+        "import x from 'https://x/y.js'", "await import('http://x/y.js')", "new Deno.Command('curl')", "Deno.run({cmd: ['curl']})",
+    ):
+        assert network_command_reason(f"deno -e \"{code}\"") is not None, code
+    # Bracket expressions and ambiguity.
+    from ghost_run.network import _awk_lex
+
+    assert _awk_lex("/[^]/]/")[1] is True
+    assert _awk_lex("/[]/]/")[1] is True
+    assert _awk_lex("/[^]]/ { x }")[1] is False
+    assert network_command_reason("awk 'BEGIN{x = i++ / 2; getline < \"curl\"}'") is not None
+    assert network_command_reason("awk 'BEGIN{print 1 | \"python3 -c 1\"; curl}'") is None
+    assert network_command_reason("awk 'BEGIN{print 1 | \"python3 -\"; curl}'") is not None
+    assert network_command_reason("awk 'BEGIN{print 1 | \"env python3 -\"; curl}'") is not None
+    # bwrap operand counts.
+    assert network_command_reason("bwrap --overlay a b c curl x") is not None
+    assert network_command_reason("bwrap --symlink a b --bind c d --ro-bind e f curl x") is not None
+    assert network_command_reason("bwrap --overlay a b c ls") is None
+
+
+def test_round10_pins_from_mutation_survivors():
+    from ghost_run.network import _awk_lex
+
+    def kinds(program):
+        tokens, uncertain = _awk_lex(program)
+        return [program[s:e] for kind, s, e in tokens if kind == 1], uncertain
+
+    # Redirect forms: bare operator followed by its target, and ``&>``.
+    for tail in ("&>/dev/null", "&>> log", "<& 0", ">& log", ">& 2", ">| log", "<> log", "2>& 1"):
+        assert network_command_reason(f"echo 'curl x' | bash {tail}") is not None, tail
+    assert network_command_reason("echo hi &>f curl x") is None
+    # Lexer: division after a string or a regex, ++ then division, brackets, escapes, newline in a string.
+    assert kinds('x = "a" / 2 / 3') == ([], False)
+    assert kinds("/a/ / 2 / 3") == (["/a/"], False)
+    assert _awk_lex("i++ / 2 / 3")[1] is True
+    assert _awk_lex("/[\\]/]/")[1] is True
+    assert _awk_lex('print "abc\nx = 1')[1] is True
+    # An escaped quote does not end a string; a comparison is not an assignment.
+    assert network_command_reason("awk 'BEGIN{x = \"a\\\"b\"; print | \"ls\"; y = \"curl x\"}'") is None
+    assert network_command_reason("awk 'BEGIN{if (c == \"curl\") print 1 | c}'") is None
+    assert network_command_reason("awk 'BEGIN{if (c != \"curl\") print 1 | c}'") is None
+    assert network_command_reason("awk 'BEGIN{if (c <= \"curl\") print 1 | c}'") is None
+    assert network_command_reason("awk 'BEGIN{c = \"curl\"; print 1 | c}'") is not None
+    # Here-string text is read as the program; a heredoc scans the whole command.
+    assert network_command_reason("awk -f /dev/stdin <<<'BEGIN{system(\"curl x\")}'") is not None
+    assert network_command_reason("awk -f /dev/stdin <<<'BEGIN{print 1}' x") is None
+    assert network_command_reason("awk -f /dev/stdin data.txt <<<'BEGIN{system(\"curl x\")}'") is not None
+    assert network_command_reason("awk -f /dev/stdin data.txt <<<'BEGIN{print 1}'") is None
+    # Many one-operand bwrap options must not hit the wrapper state cap.
+    many = " ".join(f"--tmpfs /t{i} --dir /d{i} --chdir /" for i in range(6))
+    assert network_command_reason(f"bwrap {many} ls") is None
+    assert network_command_reason(f"bwrap {many} curl x") is not None
+    assert network_command_reason("nix-shell -p curl --run 'ls'") is None
