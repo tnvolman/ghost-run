@@ -43,7 +43,11 @@ def test_heuristics(c, level, tag):
         assert tag in r["tags"]
 
 
-@pytest.mark.parametrize("name", [".ghost-run-test", ".ghost-runignore", "sub/.ghost-run-test"])
+@pytest.mark.parametrize(
+    "name",
+    [".ghost-run-test", ".ghost-runignore", "sub/.ghost-run-test",
+     ".GHOST-RUN-TEST", ".Ghost-Run-Test", ".GHOST-RUNIGNORE", "sub/.Ghost-RunIgnore"],
+)
 @pytest.mark.parametrize("kind", ["added", "modified", "deleted"])
 def test_ghost_run_control_files_are_high(name, kind):
     r = risk.classify_change(ch(name, kind))

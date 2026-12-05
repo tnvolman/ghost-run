@@ -95,7 +95,7 @@ def classify_change(
         hits.append(("high", "secrets", f"Touches a secrets file ({name}); could leak or wipe credentials."))
     elif kind != "deleted" and _SECRET_CONTENT.search(ud):
         hits.append(("high", "secrets", "Adds what looks like a key, token, or password."))
-    if name in _CONTROL_FILES:
+    if name.lower() in _CONTROL_FILES:
         hits.append((
             "high",
             "self-tamper",
@@ -315,7 +315,7 @@ def model_notes(
         for c in changes[:40]
     ]
     prompt = (
-        "You review file changes an AI agent made in a sandbox. For each path, write one short "
+        "You review file changes an AI agent made in a temporary copy of a project folder. For each path, write one short "
         "plain-English sentence on what could go wrong if applied. Reply with JSON only: "
         '{"summary": "<one sentence>", "notes": {"<path>": "<sentence>"}}.\n\n' + json.dumps(items)
     )
