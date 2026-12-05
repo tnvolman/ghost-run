@@ -43,6 +43,21 @@ def test_heuristics(c, level, tag):
         assert tag in r["tags"]
 
 
+@pytest.mark.parametrize("name", [".ghost-run-test", ".ghost-runignore", "sub/.ghost-run-test"])
+@pytest.mark.parametrize("kind", ["added", "modified", "deleted"])
+def test_ghost_run_control_files_are_high(name, kind):
+    r = risk.classify_change(ch(name, kind))
+    assert r["level"] == "high"
+    assert "self-tamper" in r["tags"]
+    assert "\n" not in r["reason"]
+
+
+def test_control_file_levels_through_annotate():
+    out = risk.annotate([ch(".ghost-run-test"), ch("src/app.js")])
+    levels = {c["path"]: c["risk"]["level"] for c in out}
+    assert levels == {".ghost-run-test": "high", "src/app.js": "low"}
+
+
 def test_mass_delete_and_sorting():
     changes = [ch(f"src/f{i}.js", "deleted") for i in range(6)] + [ch("README.md", "added")]
     out = risk.annotate(changes)

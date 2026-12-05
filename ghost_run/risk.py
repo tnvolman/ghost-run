@@ -40,6 +40,10 @@ _SECRET_CONTENT = re.compile(
     r"gh[pousr]_[A-Za-z0-9]{30,}|(api[_-]?key|secret|password|token)\s*[:=]\s*\S{6,})",
     re.I | re.M,
 )
+# Ghost Run's own control files. Applying an edit changes which command future
+# Verify runs execute (.ghost-run-test) or which files future diffs hide
+# (.ghost-runignore), so any change to them is always HIGH.
+_CONTROL_FILES = {".ghost-run-test", ".ghost-runignore"}
 _LOCKFILES = {
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "poetry.lock",
     "Pipfile.lock", "Cargo.lock", "Gemfile.lock", "composer.lock", "go.sum", "uv.lock",
@@ -91,6 +95,12 @@ def classify_change(
         hits.append(("high", "secrets", f"Touches a secrets file ({name}); could leak or wipe credentials."))
     elif kind != "deleted" and _SECRET_CONTENT.search(ud):
         hits.append(("high", "secrets", "Adds what looks like a key, token, or password."))
+    if name in _CONTROL_FILES:
+        hits.append((
+            "high",
+            "self-tamper",
+            f"Edits Ghost Run's own control file ({name}); changes what future Verify runs or diffs hide.",
+        ))
     if _MIGRATION.search(path):
         hits.append(("high", "migration", "Database migration; can change or drop real data."))
     if kind == "deleted" and mass_delete:
