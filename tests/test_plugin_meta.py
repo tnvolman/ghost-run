@@ -207,11 +207,10 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "-f FILE",
         "importlib.import_module",
         "131,072 characters",
-        "0.79 s through the watchdog",
+        "1.09 s through the watchdog",
         "array element",
         "ENVIRON",
         "ARGV",
-        "sprintf",
         "read x; eval $x",
         "cat <<< 'curl x' | sh",
         "gdb --args",
@@ -226,7 +225,7 @@ def test_readme_and_plugin_yaml_state_the_same_cap_and_measured_worst_case():
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
     for text in (readme, plugin):
         assert "131,072 characters" in text and "blocked with a message instead of analyzed" in text
-        assert "0.79 s through the watchdog" in text and "296 shapes" in text
+        assert "1.09 s through the watchdog" in text and "304 shapes" in text
         assert "kills that process after 2 seconds" in text
         assert "0.3 seconds" not in text and "84 shapes" not in text
         assert "Every path is linear" not in text
@@ -244,7 +243,16 @@ def test_documented_cap_matches_the_code():
 def test_readme_names_the_awk_and_env_s_gaps_left_open():
     """Round 11 (S7): the gaps the guard does not catch are listed, not hidden."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    for needle in ("array element", 'ENVIRON["c"]', "ARGV[1]", "`sprintf`", "read x; eval"):
+    for needle in ("array element", 'ENVIRON["c"]', "ARGV[1]", "read x; eval", "no in-process fallback"):
         assert needle in readme, f"README does not mention {needle!r}"
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "Documented, not fixed" in changelog and "ENVIRON" in changelog
+
+
+def test_docs_describe_the_continuation_and_escape_scans_and_their_over_block():
+    """Governor on a2455a0: say what the continuation fix covers, and that it can over-block."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    assert "with every backslash-newline removed" in readme and "escapes decoded" in readme
+    assert "can over-block" in readme
+    assert "every backslash-newline removed" in plugin and "escapes decoded" in plugin
