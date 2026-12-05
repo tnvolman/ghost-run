@@ -1927,7 +1927,9 @@ def test_round10_pins_from_mutation_survivors():
     assert network_command_reason("awk -f /dev/stdin data.txt <<<'BEGIN{system(\"curl x\")}'") is not None
     assert network_command_reason("awk -f /dev/stdin data.txt <<<'BEGIN{print 1}'") is None
     # Many one-operand bwrap options must not hit the wrapper state cap.
-    many = " ".join(f"--tmpfs /t{i} --dir /d{i} --chdir /" for i in range(6))
+    many = " ".join(f"--tmpfs /t{i}" for i in range(40))
     assert network_command_reason(f"bwrap {many} ls") is None
     assert network_command_reason(f"bwrap {many} curl x") is not None
     assert network_command_reason("nix-shell -p curl --run 'ls'") is None
+    # Concatenation is not an assignment: ``print a "curl x"`` does not make ``a`` a command variable.
+    assert network_command_reason("awk 'BEGIN{a b \"curl x\"; print 1 | a}'") is None
