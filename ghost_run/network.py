@@ -15,7 +15,8 @@ import re
 import shlex
 import subprocess
 import sys
-from typing import FrozenSet, List, Optional
+from pathlib import Path
+from typing import FrozenSet, List, Optional, Tuple
 
 # Built-in Hermes tools that reach the network (or a remote browser).
 NETWORK_TOOLS: FrozenSet[str] = frozenset(
@@ -305,6 +306,36 @@ def _subcommand(program: str, args: List[str]) -> str:
     return ""
 
 
+def _git_config_looks_like_network(args: List[str]) -> Optional[str]:
+    """``git -c alias.x='!curl x' x``: a shell alias in a config override."""
+    i, n = 0, len(args)
+    while i < n:
+        tok = args[i]
+        value = None
+        if tok in ("-c", "--config") and i + 1 < n:
+            value = args[i + 1]
+            i += 2
+        elif tok.startswith("--config="):
+            value = tok[9:]
+            i += 1
+        else:
+            i += 1
+            continue
+        _, sep, text = value.partition("=")
+        if not sep:
+            continue
+        # A ``!`` alias runs a shell command. ``core.sshCommand`` is already a
+        # network hook; both are blocked when the value names a tool or ssh.
+        if text.lstrip().startswith("!") and (
+            _SPAWN_TOOL.search(text) or "ssh" in text.lower()
+        ):
+            return "git -c"
+        key = value[: len(value) - len(text) - 1].lower()
+        if key.endswith("sshcommand") or key.endswith(".insteadof"):
+            return "git -c"
+    return None
+
+
 def _split_pipelines(command: str) -> List[List[str]]:
     """Split *command* into pipelines (stages joined only by ``|``)."""
     pipelines: List[List[str]] = []
@@ -350,6 +381,15 @@ def _split_pipelines(command: str) -> List[List[str]]:
             buf.append(c)
             i += 1
             buf.append(command[i])
+        elif c == "#" and (not buf or buf[-1] in " \t"):
+            # A comment starts at a word boundary and ends at the newline.
+            # Bash does not continue a comment with a backslash, and a quote
+            # inside it must not change quote state (``# it's here\nwget``).
+            j = command.find("\n", i)
+            if j < 0:
+                break
+            i = j
+            continue
         elif c in "'\"":
             quote = c
             buf.append(c)
@@ -687,7 +727,11 @@ def _echo_script_args(program: str, args: List[str]) -> List[str]:
     return args
 
 
-_PRODUCER_ESCAPE = re.compile(r"\\(?:0?[0-7]{1,3}|x[0-9A-Fa-f]{1,2}|.)", re.S)
+# Longer forms first so ``\u0063`` is one escape, not ``\u`` plus ``0063``.
+_PRODUCER_ESCAPE = re.compile(
+    r"\\(?:u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|0?[0-7]{1,3}|x[0-9A-Fa-f]{1,2}|.)",
+    re.S,
+)
 _PRODUCER_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v", "\\": "\\"}
 
 
@@ -705,11 +749,68 @@ def _producer_unescape(text: str) -> str:
         body = match.group(0)[1:]
         if body[0] == "x" and len(body) > 1:
             return chr(int(body[1:], 16))
+        if body[0] in "uU" and len(body) > 1:
+            # bash printf ``\uHHHH`` / ``\UHHHHHHHH`` (not POSIX). Invalid
+            # code points stay as written, which can only over-block.
+            try:
+                return chr(int(body[1:], 16))
+            except ValueError:
+                return match.group(0)
         if body[0] in "01234567":
             return chr(int(body, 8) & 0xFF)
         return _PRODUCER_ESCAPES.get(body, match.group(0))
 
     return _PRODUCER_ESCAPE.sub(one, text)
+
+
+# ``%%``, then a conversion: width/flags are skipped. Unknown conversions still
+# consume an argument, which can only over-block.
+_PRINTF_CONV = re.compile(r"%[-+#0-9. *]*([sScbdiouxXeEfFgGaA%]|$)")
+
+
+def _printf_expanded(pieces: List[str]) -> str:
+    """Best-effort reconstruction of what ``printf FORMAT ARGS...`` writes.
+
+    ``printf 'cu%sl x' r`` writes ``curl x``. The result is scanned as a script
+    when printf is piped to a shell. Formats we do not fully apply still consume
+    an argument and append leftover arguments, so this can over-block, never
+    under-block a substitution we do handle.
+    """
+    if len(pieces) < 2:
+        return ""
+    fmt, args = pieces[0], list(pieces[1:])
+    if "%" not in fmt:
+        return ""
+    out: List[str] = []
+    i, n, ai = 0, len(fmt), 0
+    while i < n:
+        if fmt[i] != "%":
+            out.append(fmt[i])
+            i += 1
+            continue
+        if i + 1 < n and fmt[i + 1] == "%":
+            out.append("%")
+            i += 2
+            continue
+        match = _PRINTF_CONV.match(fmt, i)
+        if match is None or not match.group(1):
+            out.append(fmt[i:])
+            out.extend(args[ai:])
+            break
+        conv = match.group(1)
+        i = match.end()
+        if ai >= len(args):
+            break
+        arg = args[ai]
+        ai += 1
+        if conv == "c":
+            out.append(arg[:1])
+        elif conv == "b":
+            out.append(_producer_unescape(arg) or arg)
+        else:
+            out.append(arg)
+    out.extend(args[ai:])
+    return "".join(out)
 
 
 def _check_pipe_to_shell(
@@ -752,6 +853,13 @@ def _check_pipe_to_shell(
         # Also read the text as the producer writes it (escapes decoded). Each decoded
         # text is no longer than its source, so the extra scans stay under the cap.
         texts += [d for d in map(_producer_unescape, texts) if d]
+        if prog == "printf":
+            expanded = _printf_expanded(pieces)
+            if expanded:
+                texts.append(expanded)
+                decoded = _producer_unescape(expanded)
+                if decoded:
+                    texts.append(decoded)
         if awk_stdin:
             if any(_check_awk([], [text]) for text in texts):
                 return "awk"
@@ -1065,6 +1173,11 @@ def _check_tokens(
     if program == "find":
         return _check_find_exec(args, full, depth, budget)
 
+    if program == "git":
+        git_c = _git_config_looks_like_network(args)
+        if git_c:
+            return git_c
+
     base = program.rstrip("0123456789.") if program.startswith("pip") else program
     if base in _NETWORK_SUBCOMMANDS:
         sub = _subcommand(base, args)
@@ -1170,21 +1283,166 @@ def _python_alias_spawn(code: str) -> bool:
     return False
 
 
-def _without_line_continuations(text: str) -> str:
-    """*text* with every backslash-newline removed, or "" when it has none.
+# A backslash plus one of these is a line continuation in python, node and awk
+# strings (CRLF must come before CR, or ``\\\r\n`` would leave a stray LF).
+_LINE_CONTINUATION = re.compile(r"\\(?:\r\n|\r|\n|\u2028|\u2029)")
 
-    Python, node and awk string literals (and a shell that reads the text) join a
-    backslash-newline, so ``"cu\\<NL>rl x"`` runs curl. The text is scanned as it is
-    and once more with them removed; the second scan may over-block, never under-block.
+
+def _without_line_continuations(text: str) -> str:
+    """*text* with every backslash-newline deleted, or "" when it has none.
+
+    Deleting everywhere welds tokens a language keeps apart (``import\\<NL>subprocess``
+    becomes ``importsubprocess``; ``# c\\<NL>system`` swallows the next line).
+    Callers that need a second scan should use ``_continuation_scripts``, which
+    also builds a context-aware join and a fail-closed tool-name check.
     """
-    return text.replace("\\\n", "") if "\\\n" in text else ""
+    if _LINE_CONTINUATION.search(text) is None:
+        return ""
+    return _LINE_CONTINUATION.sub("", text)
+
+
+def _join_continuations_by_context(text: str) -> str:
+    """Join line continuations the way the languages mostly do.
+
+    Inside quoted strings (including python triple quotes and backticks), the
+    backslash and the terminator are deleted. In a ``#`` or ``//`` comment, the
+    backslash is dropped and the newline is kept, so the comment still ends.
+    In a block comment, the continuation is deleted. Everywhere else it is
+    replaced by a space, so ``import\\<NL>subprocess`` stays two words and
+    ``x=1\\<NL>system`` still contains the word ``system``.
+    """
+    n = len(text)
+    out: List[str] = []
+    i = 0
+    quote: Optional[str] = None
+    comment: Optional[str] = None
+    while i < n:
+        if comment == "/*":
+            if text.startswith("*/", i):
+                out.append("*/")
+                i += 2
+                comment = None
+                continue
+            out.append(text[i])
+            i += 1
+            continue
+        if comment in ("#", "//"):
+            m = _LINE_CONTINUATION.match(text, i)
+            if m:
+                out.append(m.group(0)[1:])
+                i = m.end()
+                comment = None
+                continue
+            ch = text[i]
+            out.append(ch)
+            i += 1
+            if ch in "\n\r\u2028\u2029":
+                if ch == "\r" and i < n and text[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                comment = None
+            continue
+        m = _LINE_CONTINUATION.match(text, i)
+        if m:
+            if not quote:
+                out.append(" ")
+            i = m.end()
+            continue
+        if quote is None:
+            if text.startswith('"""', i):
+                quote = '"""'
+                out.append('"""')
+                i += 3
+                continue
+            if text.startswith("'''", i):
+                quote = "'''"
+                out.append("'''")
+                i += 3
+                continue
+            ch = text[i]
+            if ch in "\"'`":
+                quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "#":
+                comment = "#"
+                out.append(ch)
+                i += 1
+                continue
+            if text.startswith("//", i):
+                comment = "//"
+                out.append("//")
+                i += 2
+                continue
+            if text.startswith("/*", i):
+                comment = "/*"
+                out.append("/*")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        # Inside a quoted string: keep escaped non-continuation pairs, close the quote.
+        if text[i] == "\\" and i + 1 < n and _LINE_CONTINUATION.match(text, i) is None:
+            out.append(text[i])
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if text.startswith(quote, i):
+            out.append(quote)
+            i += len(quote)
+            quote = None
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+@functools.lru_cache(maxsize=32)
+def _continuation_scripts(text: str) -> Tuple[str, ...]:
+    """Joined readings of *text* when it contains a line continuation.
+
+    Returns the context-aware join, the uniform-delete join, the uniform-space
+    join, and a reading that drops only the backslash (so a comment still ends).
+    """
+    if not text or _LINE_CONTINUATION.search(text) is None:
+        return ()
+    deleted = _LINE_CONTINUATION.sub("", text)
+    spaced = _LINE_CONTINUATION.sub(" ", text)
+    keep_nl = _LINE_CONTINUATION.sub(lambda m: m.group(0)[1:], text)
+    context = _join_continuations_by_context(text)
+    out: List[str] = []
+    seen = {text}
+    for v in (context, deleted, spaced, keep_nl):
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return tuple(out)
+
+
+def _continuation_hides_a_tool(*texts: str) -> bool:
+    """True when a continuation is present and a denylisted tool appears in any reading."""
+    for text in texts:
+        if not text or _LINE_CONTINUATION.search(text) is None:
+            continue
+        if _SPAWN_TOOL.search(text) or "/inet/" in text:
+            return True
+        for variant in _continuation_scripts(text):
+            if _SPAWN_TOOL.search(variant) or "/inet/" in variant:
+                return True
+    return False
 
 
 def _code_looks_like_network(code: str, program: str = "") -> bool:
     if _code_looks_like_network_once(code, program):
         return True
-    joined = _without_line_continuations(code)
-    return bool(joined) and _code_looks_like_network_once(joined, program)
+    variants = _continuation_scripts(code)
+    if not variants:
+        return False
+    if any(_code_looks_like_network_once(v, program) for v in variants):
+        return True
+    return _continuation_hides_a_tool(code)
 
 
 def _code_looks_like_network_once(code: str, program: str = "") -> bool:
@@ -1515,6 +1773,11 @@ def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
             and toks[eq - 1][0] == _K_WORD
         ):
             cmd_vars.add(script[toks[eq - 1][1] : toks[eq - 1][2]])
+        # gawk ``getline l < "/inet/tcp/0/h/80"`` is a redirect, not a pipe.
+        if tool_in and "/inet/" in body:
+            prev = before(idx)
+            if prev >= 0 and script[toks[prev][1] : toks[prev][2]] == "<":
+                return True
         if not (piped_to(idx) or piped_from(idx)):
             continue
         if tool_in:
@@ -1597,24 +1860,38 @@ def _check_awk(
     """
     scripts, assigns, stdin_program = _awk_parse(args)
     scripts = scripts + list(extra_scripts or [])
+    # A here-string's program text is a following token (``<<< "BEGIN{...}"``).
+    # That is not the same as scanning *full*: a shell ``-v c=curl`` is only
+    # visible as an awk assignment when we parse args, not when the whole
+    # command is lexed as an awk program. A heredoc body is not in args, so
+    # those stages also scan *full*, once per command (cached): N stdin stages
+    # must not rescan the command N times.
+    need_full = False
     if stdin_program:
-        # ``awk -f /dev/stdin <<< 'BEGIN{...}'`` and ``<<EOF`` heredocs: the
-        # program text sits in the command itself. A heredoc body is scanned as
-        # the whole command text (an over-approximation).
-        heredoc = False
         for idx, tok in enumerate(args):
             if tok == "<<<" and idx + 1 < len(args):
                 scripts.append(args[idx + 1])
             elif tok.startswith("<<"):
-                heredoc = True  # ``<<EOF``, and the attached ``<<<'text'`` too
-        if heredoc and full:
-            scripts.append(full)  # once, however many ``<<`` the command has
+                need_full = True
     cmd_vars = set()
+    assign_texts: List[str] = []
     for value in assigns:
         name, sep, text = value.partition("=")
-        if sep and (_SPAWN_TOOL.search(text) or "/inet/" in text):
-            cmd_vars.add(name)
-    for script in scripts + [j for j in map(_without_line_continuations, scripts) if j]:
+        if not sep:
+            continue
+        # A ``-v`` value also joins a backslash-newline (``-v c='cu\\<NL>rl x'``).
+        assign_texts.append(text)
+        assign_texts.extend(_continuation_scripts(text))
+        for candidate in (text, *_continuation_scripts(text)):
+            if candidate and (_SPAWN_TOOL.search(candidate) or "/inet/" in candidate):
+                cmd_vars.add(name)
+                break
+    if _continuation_hides_a_tool(*assigns, *scripts):
+        return "awk"
+    scan_scripts = list(scripts)
+    for script in scripts:
+        scan_scripts.extend(_continuation_scripts(script))
+    for script in scan_scripts:
         if _awk_network_pipe(script, cmd_vars):
             return "awk"
         if "sprintf" in script and "|" in script and _SPAWN_TOOL.search(script):
@@ -1622,10 +1899,18 @@ def _check_awk(
             # one (``system`` is checked above), so fail closed when a tool is named.
             return "awk"
         if _AWK_SPAWN.search(script) and (
-            _SPAWN_TOOL.search(script) or any(_SPAWN_TOOL.search(v) for v in assigns)
+            _SPAWN_TOOL.search(script) or any(_SPAWN_TOOL.search(v) for v in assign_texts)
         ):
             return "awk"
+    if need_full and full and _awk_text_is_network(full):
+        return "awk"
     return None
+
+
+@functools.lru_cache(maxsize=32)
+def _awk_text_is_network(script: str) -> bool:
+    """Scan *script* once as an awk program. Cached for multi-stage stdin awk."""
+    return bool(_check_awk([], [script], full=""))
 
 
 def _bundled_inline_code(
@@ -1822,9 +2107,35 @@ _WATCHDOG_SECONDS = 2.0
 _WORKER_PREFIX = "GHOST-RUN-RESULT:"
 
 
+def _source_at_import() -> bytes:
+    """The contents of this file when it was imported, or empty if unreadable."""
+    try:
+        return Path(__file__).read_bytes()
+    except OSError:
+        return b""
+
+
+# The worker execs this snapshot, not the copy on disk, so overwriting
+# ``network.py`` mid-session cannot disarm the guard.
+_FROZEN_SOURCE = _source_at_import()
+
+# Reads SOURCE + NUL + COMMAND on stdin and runs the analysis from SOURCE.
+_WORKER_BOOTSTRAP = "\n".join((
+    "import sys",
+    "raw = sys.stdin.buffer.read()",
+    "nul = raw.find(b'\\0')",
+    "if nul < 0: raise SystemExit(2)",
+    "ns = {'__name__': 'ghost_run.network', '__file__': 'frozen:network.py'}",
+    "exec(compile(raw[:nul], 'frozen:network.py', 'exec'), ns)",
+    "cmd = raw[nul + 1:].decode('utf-8', 'surrogatepass')",
+    "hit = ns['network_text_match'](cmd) or ''",
+    "sys.stdout.write(ns['_WORKER_PREFIX'] + hit.replace('\\n', ' ') + '\\n')",
+))
+
+
 def _worker_command() -> List[str]:
-    """Argv for the analysis process: this file, run as a script, isolated."""
-    return [sys.executable, "-I", "-S", os.path.abspath(__file__), "--worker"]
+    """Argv for the analysis process: a short -c bootstrap, source on stdin."""
+    return [sys.executable, "-I", "-S", "-c", _WORKER_BOOTSTRAP]
 
 
 def _run_in_worker(
@@ -1837,13 +2148,19 @@ def _run_in_worker(
     Returns the label of the first network-looking command, ``""`` for none,
     ``"analysis-timeout"`` when the budget ran out (the worker is killed), or
     ``"guard-error"`` when the worker could not start, crashed or answered
-    with anything but one result line.
+    with anything but one result line. The default worker execs the source
+    captured at import, not the file on disk.
     """
     budget = _WATCHDOG_SECONDS if seconds is None else seconds
+    if argv is None:
+        payload = _FROZEN_SOURCE + b"\0" + command.encode("utf-8", "surrogatepass")
+        argv = _worker_command()
+    else:
+        payload = command.encode("utf-8", "surrogatepass")
     try:
         done = subprocess.run(
-            argv or _worker_command(),
-            input=command.encode("utf-8", "surrogatepass"),
+            argv,
+            input=payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=budget,
@@ -1894,10 +2211,11 @@ def _reason_for(command: str, hit: str) -> Optional[str]:
     if hit == "guard-error":
         return (
             "ghost-run: blocked a shell command while Ghost Mode is on (guard-error: the "
-            "network guard checks each command in a separate Python process, "
-            "`<python> -I -S ghost_run/network.py --worker`, and that process could not "
-            "start, crashed or gave no answer; Ghost Mode needs to be able to start it, "
-            "so fix the Python the host runs or turn Ghost Mode off)"
+            "network guard checks each command in a separate Python process that "
+            "runs the analysis source captured at import (not the copy on disk), "
+            "and that process could not start, crashed or gave no answer; Ghost Mode "
+            "needs to be able to start it, so fix the Python the host runs or turn "
+            "Ghost Mode off)"
         )
     if hit:
         return (

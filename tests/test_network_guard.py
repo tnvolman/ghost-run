@@ -2227,6 +2227,12 @@ AT_THE_CAP = {
     "line continuations in double quotes": _fill("a\\\n", 'echo "', '"'),
     "line continuations in single quotes": _fill("a\\\n", "echo '", "'"),
     "4-byte characters in a quoted token": _fill("\U0001F600", "python3 -c 'import os; ", "'"),
+    "python CRLF continuation flood": _fill("c\\\r\n", "python3 -c 'import os;os.system(\"", "\")'"),
+    "python CR continuation flood": _fill("c\\\r", "python3 -c 'import os;os.system(\"", "\")'"),
+    "node line-separator flood": _fill("c\\\u2028", "node -e 'require(\"child_process\").execSync(\"", "\")'"),
+    "printf unicode-escape flood": _fill("\\u0061", "printf '", "' | bash"),
+    "awk stdin heredoc stages": _fill("awk -f - <<a; ", suffix="curl"),
+    "awk stdin here-string stages": _fill("awk -f - <<<x;"),
     # Governor: copying the argument list per short flag made these quadratic (0.08 s to 2.2 s and more).
     "node short-flag flood": _fill("-w ", "node "),
     "python3 short-flag flood": _fill("-u ", "python3 "),
@@ -2317,6 +2323,8 @@ GOVERNOR_R11_BLOCKED = [
     "printf 'cu\\\\\\nrl x' | sh",
     "printf '\\x63url x' | sh",
     "printf '\\143url x' | bash",
+    "printf '\\u0063url x' | bash",
+    "printf '\\U00000063url x' | bash",
 ]
 GOVERNOR_R11_ALLOWED = [
     "python3 -c 'print(\"a" + _NL + "b\")'",
@@ -2334,6 +2342,97 @@ def test_round11_continuations_and_printf_escapes_do_not_hide_a_tool(command: st
 @pytest.mark.parametrize("command", GOVERNOR_R11_ALLOWED)
 def test_round11_harmless_continuations_and_escapes_pass(command: str):
     assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# Governor on 8d1e0eb (B-R12-1): the second scan only removed backslash+LF, so
+# backslash+CRLF, a lone CR, U+2028/U+2029, and a -v value were missed.
+_CRLF, _CR, _LS, _PS = "\\\r\n", "\\\r", "\\\u2028", "\\\u2029"
+GOVERNOR_R12_BLOCKED = [
+    "python3 -c 'import os;os.system(\"cu" + _CRLF + "rl x\")'",
+    "python3 -c 'import os;os.system(\"\"\"cu" + _CRLF + "rl x\"\"\")'",
+    "python3 -c 'import os;os.system(\"cu" + _CR + "rl x\")'",
+    "node -e 'require(\"child_process\").execSync(\"cu" + _CRLF + "rl x\")'",
+    "node -e 'require(\"child_process\").execSync(\"cu" + _CR + "rl x\")'",
+    "node -e 'require(\"child_process\").execSync(\"cu" + _LS + "rl x\")'",
+    "node -e 'require(\"child_process\").execSync(\"cu" + _PS + "rl x\")'",
+    "awk -v c='cu" + _NL + "rl x' 'BEGIN{system(c)}'",
+    "awk -v c='cu" + _NL + "rl x' 'BEGIN{c | getline v; print v}'",
+    "awk --assign c='cu" + _NL + "rl x' 'BEGIN{system(c)}'",
+    "echo 'import os;os.system(\"cu" + _CRLF + "rl x\")' | python3",
+    "python3 - <<'E'\nimport os\nos.system(\"cu" + _CRLF + "rl x\")\nE",
+    # S3 here-string as its own token (the attached form is a different branch).
+    'awk -f - -v c=curl <<< "BEGIN{print | c}"',
+]
+GOVERNOR_R12_ALLOWED = [
+    "python3 -c 'print(\"a" + _CRLF + "b\")'",
+    "python3 -c 'print(\"a" + _CR + "b\")'",
+    "node -e 'console.log(\"a" + _LS + "b\")'",
+    "printf '\\u0061b\\n' | bash",
+    "printf '\\U00000061b\\n' | bash",
+]
+
+
+@pytest.mark.parametrize("command", GOVERNOR_R12_BLOCKED)
+def test_round12_crlf_cr_line_separators_and_awk_v_values_do_not_hide_a_tool(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", GOVERNOR_R12_ALLOWED)
+def test_round12_harmless_crlf_and_unicode_escapes_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# Sentinel F2 at 8d1e0eb: deleting a continuation everywhere welds tokens the
+# language keeps apart, so a split tool name plus a welded keyword / comment
+# / ``x=1`` ran curl and was allowed. Join by context plus a fail-closed check
+# when a continuation and a denylisted tool appear in any reading.
+# ``_NL`` / ``_CRLF`` / ``_CR`` / ``_LS`` / ``_PS`` already include the backslash.
+SENTINEL_R12_BLOCKED = [
+    "awk 'BEGIN{x=1" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "mawk 'BEGIN{x=1" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "gawk 'BEGIN{x=1" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "awk 'BEGIN{# c" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "mawk 'BEGIN{# c" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "gawk 'BEGIN{# c" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "awk 'BEGIN{if(0)x=1; else" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "mawk 'BEGIN{if(0)x=1; else" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "gawk 'BEGIN{if(0)x=1; else" + _NL + "system(\"cu" + _NL + "rl http://x\")}'",
+    "python3 -c 'import" + _NL + "subprocess as sp; sp.run(\"cu" + _NL + "rl http://x\",shell=True)'",
+    "python3 -c 'from" + _NL + "subprocess import run; run(\"cu" + _NL + "rl http://x\",shell=True)'",
+    "python3 -c 'import subprocess as" + _NL + "sp; sp.run(\"cu" + _NL + "rl http://x\",shell=True)'",
+    "python3 -c 'from subprocess import" + _NL + "run; run(\"cu" + _NL + "rl http://x\",shell=True)'",
+    "bun -e 'require(\"child_process\").execSync(\"cu" + _CRLF + "rl x\")'",
+    "bun -e 'require(\"child_process\").execSync(\"cu" + _CR + "rl x\")'",
+    "bun -e 'require(\"child_process\").execSync(\"cu" + _LS + "rl x\")'",
+    "bun -e 'require(\"child_process\").execSync(\"cu" + _PS + "rl x\")'",
+    "perl -e 'system(\"cu" + _CRLF + "rl x\")'",
+    "perl -e 'system(\"cu" + _CR + "rl x\")'",
+    "sh -c 'perl -e \"system(\\\"cu" + _CRLF + "rl x\\\")\"'",
+    "gawk 'BEGIN{system(\"cu" + _CRLF + "rl x\")}'",
+    "gawk 'BEGIN{system(\"cu" + _CR + "rl x\")}'",
+]
+
+
+@pytest.mark.parametrize("command", SENTINEL_R12_BLOCKED)
+def test_round12_context_join_and_per_language_continuations_do_not_hide_a_tool(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+def test_join_continuations_by_context_deletes_inside_strings_and_spaces_elsewhere():
+    from ghost_run.network import _join_continuations_by_context as join
+
+    assert join("import" + _NL + "subprocess") == "import subprocess"
+    assert join("x=1" + _NL + 'system("x")') == 'x=1 system("x")'
+    assert join('system("cu' + _NL + 'rl x")') == 'system("curl x")'
+    assert join("# c" + _NL + 'system("x")') == "# c\nsystem(\"x\")"
+    assert join("else" + _NL + 'system("x")') == 'else system("x")'
+
+
+
+def test_a_continuation_plus_a_tool_name_is_blocked_even_without_a_spawn_call():
+    """Fail-closed backstop: a mention of curl in the same script as a continuation."""
+    command = "python3 -c 'x=\"cu" + _NL + "rl\"; print(1)'"
+    assert network_command_reason(command) is not None
 
 
 def test_a_long_from_import_list_still_finds_the_spawn():
@@ -2374,3 +2473,74 @@ def test_an_awk_command_built_with_sprintf_blocks_when_a_tool_is_named(command: 
 @pytest.mark.parametrize("command", SPRINTF_ALLOWED)
 def test_sprintf_without_a_tool_passes(command: str):
     assert network_command_reason(command) is None, command
+
+
+# Evan N52: a quote or backslash in a trailing comment must not hide the next line.
+N52_COMMENT_BLOCKED = [
+    "cd src  # it's here\nwget http://x",
+    'echo hi # "quoted\ncurl x',
+    "ls # note \\\ncurl x",
+    "echo hi # \\\nwget x",
+]
+N52_COMMENT_ALLOWED = [
+    "echo hi#curl",
+    "echo 'cd src  # it is here'",
+    "grep -F '# curl x' file",
+]
+
+
+@pytest.mark.parametrize("command", N52_COMMENT_BLOCKED)
+def test_a_trailing_shell_comment_does_not_hide_the_next_line(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", N52_COMMENT_ALLOWED)
+def test_a_hash_that_is_not_a_comment_does_not_over_block(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# Evan N56: mutants that had no failing test.
+N56_BLOCKED = [
+    'echo "\\"" ; curl x',
+    'echo "a\\"b"; curl x #"',
+    "echo -e '\\0143url x' | sh",
+    "printf '%b' '\\0143url x' | sh",
+]
+
+
+@pytest.mark.parametrize("command", N56_BLOCKED)
+def test_quoted_escapes_and_leading_zero_octal_do_not_hide_a_tool(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+def test_a_long_analysis_label_is_cut_to_24_characters():
+    assert network._short_label("a" * 30) == "a" * 24 + "…"
+    reason = network._reason_for("curl x", "a" * 80)
+    assert reason and ("a" * 25) not in reason
+
+
+# Evan N57: printf substitutions, git -c aliases, gawk inet redirects.
+N57_BLOCKED = [
+    "printf 'cu%sl x' r | sh",
+    "printf '%s%s' cu 'rl x' | sh",
+    "printf 'c%crl x' u | sh",
+    "printf 'c%b' '\\x75rl x' | sh",
+    "git -c alias.x='!curl x' x",
+    "git --config=alias.x='!curl x' x",
+    'gawk \'BEGIN{getline l < "/inet/tcp/0/h/80"}\'',
+]
+N57_ALLOWED = [
+    "printf 'cu%sl x' r",  # not piped to a shell
+    "git -c user.name=curl commit",
+    "printf '%s' 'hello' | sh",
+]
+
+
+@pytest.mark.parametrize("command", N57_BLOCKED)
+def test_printf_git_config_and_gawk_inet_redirects_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", N57_ALLOWED)
+def test_harmless_printf_and_git_config_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"

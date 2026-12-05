@@ -330,8 +330,10 @@ def test_concurrent_tool_calls_keep_their_own_block(tmp_path: Path):
     )
     assert block_a and block_a["action"] == "block"
     assert block_b and block_b["action"] == "block"
-    assert str(outside_a) in block_a["message"]
-    assert str(outside_b) in block_b["message"]
+    assert str(outside_a) not in block_a["message"]
+    assert str(outside_b) not in block_b["message"]
+    assert "outside working folder" in block_a["message"]
+    assert "outside working folder" in block_b["message"]
     assert outside_a.read_text(encoding="utf-8") == "a\n"
     assert outside_b.read_text(encoding="utf-8") == "b\n"
 

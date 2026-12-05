@@ -77,9 +77,7 @@ def _decide(state, tool_name: str, args: Any, tool_call_id: str = "") -> Optiona
                 ):
                     return {
                         "action": "block",
-                        "message": (
-                            f"ghost-run: blocked workdir outside working folder: {wd!r}"
-                        ),
+                        "message": "ghost-run: blocked workdir outside working folder",
                     }
 
     return None

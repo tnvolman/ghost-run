@@ -207,7 +207,7 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "-f FILE",
         "importlib.import_module",
         "131,072 characters",
-        "1.09 s through the watchdog",
+        "0.89 s through the watchdog",
         "array element",
         "ENVIRON",
         "ARGV",
@@ -225,7 +225,7 @@ def test_readme_and_plugin_yaml_state_the_same_cap_and_measured_worst_case():
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
     for text in (readme, plugin):
         assert "131,072 characters" in text and "blocked with a message instead of analyzed" in text
-        assert "1.09 s through the watchdog" in text and "304 shapes" in text
+        assert "0.89 s through the watchdog" in text and "318 shapes" in text
         assert "kills that process after 2 seconds" in text
         assert "0.3 seconds" not in text and "84 shapes" not in text
         assert "Every path is linear" not in text
@@ -250,9 +250,13 @@ def test_readme_names_the_awk_and_env_s_gaps_left_open():
 
 
 def test_docs_describe_the_continuation_and_escape_scans_and_their_over_block():
-    """Governor on a2455a0: say what the continuation fix covers, and that it can over-block."""
+    """Say exactly which continuation forms the second scan covers, and that it can over-block."""
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
-    assert "with every backslash-newline removed" in readme and "escapes decoded" in readme
-    assert "can over-block" in readme
-    assert "every backslash-newline removed" in plugin and "escapes decoded" in plugin
+    for text in (readme, plugin):
+        for needle in ("CRLF", "U+2028", "U+2029", "escapes decoded", "over-block", "-v",
+                       "captured at import", "two workers", "joined by context"):
+            assert needle in text, needle
+        assert "\\uHHHH" in text or "uHHHH" in text
+    assert "python does not join U+2028" in readme
+    assert "it's here" in readme and "cu%sl x" in readme

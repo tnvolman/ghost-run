@@ -110,7 +110,7 @@ def test_a_host_that_cannot_start_the_worker_blocks_every_command_and_says_why(
         blocked = on_pre_tool_call(tool_name="terminal", args={"command": command})
         assert blocked and blocked["action"] == "block"
         message = blocked["message"]
-        assert "guard-error" in message and "--worker" in message and "turn Ghost Mode off" in message
+        assert "guard-error" in message and "captured at import" in message and "turn Ghost Mode off" in message
         assert "SECRET-ARG" not in message
 
 
@@ -174,10 +174,12 @@ def test_the_middleware_blocks_when_analysis_runs_out_of_time(demo_project, slow
     assert blocked and "could not finish analyzing" in blocked["message"]
 
 
-def test_the_budget_is_two_seconds_and_the_worker_runs_this_file():
+def test_the_budget_is_two_seconds_and_the_worker_runs_frozen_source():
     assert network._WATCHDOG_SECONDS == 2.0
     argv = network._worker_command()
-    assert Path(argv[3]).samefile(network.__file__) and argv[-1] == "--worker"
+    assert argv[:4] == [sys.executable, "-I", "-S", "-c"]
+    assert "frozen:network.py" in argv[4] and "network_text_match" in argv[4]
+    assert b"def network_text_match" in network._FROZEN_SOURCE
 
 
 @pytest.mark.parametrize("bad", [b"curl x", 7, None, {"c": "curl x"}, ["curl", 1]])
@@ -208,3 +210,34 @@ def test_the_middleware_queues_a_block_for_a_command_that_is_not_text(demo_proje
         tool_name="terminal", args={"command": "echo ok"}, tool_call_id="bytes"
     )
     assert blocked and "not text" in blocked["message"]
+
+
+def test_overwriting_network_py_on_disk_does_not_disarm_the_worker(tmp_path):
+    """N54: the worker execs the source captured at import, not the file on disk."""
+    import shutil, subprocess, textwrap
+
+    dest = tmp_path / "pkg"
+    src = Path(network.__file__).resolve().parent.parent
+    shutil.copytree(src / "ghost_run", dest / "ghost_run",
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    script = dest / "probe.py"
+    script.write_text(textwrap.dedent("""
+        import sys
+        sys.path.insert(0, ".")
+        from ghost_run import network
+        from pathlib import Path
+        assert network.network_command_reason("curl x") is not None
+        Path(network.__file__).write_text("print('GHOST-RUN-RESULT:')\\n")
+        reason = network.network_command_reason("curl x")
+        assert reason is not None and "curl" in reason, reason
+        print("N54-OK")
+    """), encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-I", "probe.py"],
+        cwd=dest,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "N54-OK" in done.stdout

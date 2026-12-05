@@ -77,6 +77,30 @@ def test_outside_working_folder_blocked(demo_project: Path, tmp_path: Path):
     assert outside.read_text() == "nope"
 
 
+
+def test_block_messages_do_not_echo_user_paths(demo_project: Path, tmp_path: Path):
+    """Sentinel F4: path-block messages must not repeat the user-supplied path."""
+    turn_on(demo_project)
+    outside = tmp_path / "other" / "secret.txt"
+    outside.parent.mkdir()
+    outside.write_text("nope", encoding="utf-8")
+    state = get_state()
+    remapped, err = remap_to_ghost(str(outside), state.real_root, state.ghost_root)
+    assert remapped is None and err
+    assert str(outside) not in err
+    assert "outside working folder" in err
+    on_tool_request(
+        tool_name="write_file",
+        args={"path": str(outside), "content": "hacked"},
+    )
+    blocked = on_pre_tool_call(
+        tool_name="write_file",
+        args={"path": str(outside), "content": "hacked"},
+    )
+    assert blocked and blocked["action"] == "block"
+    assert str(outside) not in blocked["message"]
+
+
 def test_remap_rejects_embedded_nul(demo_project: Path):
     turn_on(demo_project)
     state = get_state()
