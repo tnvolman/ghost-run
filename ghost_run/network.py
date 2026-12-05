@@ -41,9 +41,12 @@ NETWORK_TOOLS: FrozenSet[str] = frozenset(
 # it against a denylist of network programs and network subcommands.
 #
 # It cannot see what a script, a variable (``c=curl; $c x``), an alias, a
-# compiled program or a file the agent just wrote will do when it runs. Use a
-# real sandbox (Claude Code or Cursor sandboxing, a container, a VM) when
-# you need isolation.
+# compiled program or a file the agent just wrote will do when it runs. It
+# does not undo shell expansion or encoding either: ``curl${IFS}x``, brace
+# expansion (``{curl,x}``), ANSI-C quoting (``$'\\x63url'``), globs
+# (``/usr/bin/cu?l``) and ``base64 -d | sh`` all get past it. Use a real
+# sandbox (Claude Code or Cursor sandboxing, a container, a VM) when you need
+# isolation.
 # ---------------------------------------------------------------------------
 
 # Programs that talk to the network whatever their arguments are.
@@ -136,7 +139,7 @@ _NETWORK_CODE = re.compile(
     r"socket|smtplib|ftplib|telnetlib|imaplib|poplib|paramiko|websocket|"
     r"xmlhttprequest|\bfetch\s*\(|require\(['\"](?:node:)?(?:https?|net|tls|dgram)['\"]\)|"
     r"from\s+['\"](?:node:)?(?:https?|net|tls|dgram)['\"]|net/http|net::http|lwp|"
-    r"io::socket|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
+    r"io::socket|open-uri|open_uri|uri\.open|net/(?:http|https|ftp|smtp|imap|pop|telnet)|\bnet::|http::tiny|www::|mojo::useragent|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
     r"invoke-webrequest|invoke-restmethod|webclient)"
 )
 _DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")
@@ -216,28 +219,63 @@ def _subcommand(program: str, args: List[str]) -> str:
     return ""
 
 
-def _skip_wrapper_args(wrapper: str, args: List[str]) -> List[str]:
-    """Drop a wrapper's own options and operands; return the wrapped command."""
+_MAX_WRAPPER_STATES = 32
+
+
+def _wrapper_targets(wrapper: str, args: List[str]):
+    """Return ``(candidate commands, extra command strings)`` for a wrapper.
+
+    Each candidate is the wrapped command with the wrapper's own options and
+    operands removed. A long option the table does not know (``sudo --user bob
+    curl x``) may or may not take a separate value, so the guard fails closed:
+    it tries both readings and blocks if either one is a network command.
+    ``env -S STRING`` / ``--split-string`` hands a whole command line to env,
+    so that string is returned in the extras and scanned as a command.
+    """
     value_opts = _WRAPPER_VALUE_OPTS.get(wrapper, set())
-    i = 0
-    while i < len(args):
-        tok = args[i]
-        if tok in value_opts:
-            i += 2
-        elif tok.startswith("-") and tok != "--":
-            i += 1
-        elif tok == "--":
-            i += 1
-            break
-        elif _ASSIGNMENT.match(tok) and wrapper == "env":
-            i += 1
-        elif wrapper == "timeout" and re.match(r"^\d+(?:\.\d+)?[smhd]?$", tok):
-            i += 1
-        elif wrapper == "nice" and re.match(r"^[+-]?\d+$", tok):
-            i += 1
-        else:
-            break
-    return args[i:]
+    candidates: List[List[str]] = []
+    extras: List[str] = []
+    work = [0]
+    seen = set()
+    while work and len(seen) < _MAX_WRAPPER_STATES:
+        i = work.pop()
+        if i in seen:
+            continue
+        seen.add(i)
+        while i < len(args):
+            tok = args[i]
+            if wrapper == "env" and (tok == "-S" or tok == "--split-string"):
+                if i + 1 < len(args):
+                    extras.append(args[i + 1])
+                i += 2
+            elif wrapper == "env" and tok.startswith("--split-string="):
+                extras.append(tok.split("=", 1)[1])
+                i += 1
+            elif wrapper == "env" and tok.startswith("-S") and len(tok) > 2 and not tok.startswith("--"):
+                extras.append(tok[2:])
+                i += 1
+            elif tok in value_opts:
+                i += 2
+            elif tok.startswith("--") and tok != "--":
+                if "=" not in tok:
+                    # Unknown long option: it may take the next token as its value.
+                    work.append(i + 2)
+                i += 1
+            elif tok.startswith("-") and tok != "--":
+                i += 1
+            elif tok == "--":
+                i += 1
+                break
+            elif _ASSIGNMENT.match(tok) and wrapper == "env":
+                i += 1
+            elif wrapper == "timeout" and re.match(r"^\d+(?:\.\d+)?[smhd]?$", tok):
+                i += 1
+            elif wrapper == "nice" and re.match(r"^[+-]?\d+$", tok):
+                i += 1
+            else:
+                break
+        candidates.append(args[i:])
+    return candidates, extras
 
 
 def _check_tokens(tokens: List[str], full: str, depth: int) -> Optional[str]:
@@ -263,7 +301,16 @@ def _check_tokens(tokens: List[str], full: str, depth: int) -> Optional[str]:
         return program
 
     if program in _WRAPPERS:
-        return _check_tokens(_skip_wrapper_args(program, args), full, depth + 1)
+        candidates, extras = _wrapper_targets(program, args)
+        for extra in extras:
+            hit = network_text_match(extra, depth + 1)
+            if hit:
+                return hit
+        for cand in candidates:
+            hit = _check_tokens(cand, full, depth + 1)
+            if hit:
+                return hit
+        return None
 
     if program == "eval":
         return network_text_match(" ".join(args), depth + 1)
@@ -293,21 +340,50 @@ def _check_tokens(tokens: List[str], full: str, depth: int) -> Optional[str]:
     return None
 
 
+_PERL_MODULE_FLAG = re.compile(r"^-[Mm](.+)$")
+_RUBY_REQUIRE_FLAG = re.compile(r"^-r(.+)$")
+
+
 def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str]:
-    if program.startswith(("python", "pypy")) and "-m" in args:
-        idx = args.index("-m")
-        if idx + 1 < len(args):
-            module = args[idx + 1].lower()
+    is_python = program.startswith(("python", "pypy"))
+    # python runs the first of -c / -m and hands the rest to it, so a -m that
+    # comes after -c is only an argument of the inline code.
+    for idx, tok in enumerate(args):
+        if is_python and (tok == "-m" or (tok.startswith("-m") and len(tok) > 2 and tok[2] != "-")):
+            if tok == "-m":
+                if idx + 1 >= len(args):
+                    return None
+                module, rest = args[idx + 1].lower(), args[idx + 2 :]
+            else:
+                module, rest = tok[2:].lower(), args[idx + 1 :]
             if module.split(".")[0] == "pip":
-                if _subcommand("pip", args[idx + 2 :]) in _NETWORK_SUBCOMMANDS["pip"]:
+                if _subcommand("pip", rest) in _NETWORK_SUBCOMMANDS["pip"]:
                     return "pip install"
                 return None
             if any(module == m or module.startswith(m + ".") for m in _NETWORK_PY_MODULES):
                 return f"{program} -m {module}"
-        return None
+            return None
+        if tok in _INLINE_FLAGS:
+            break
     if program == "deno" and args[:1] == ["eval"]:
         code = " ".join(args[1:])
         return program if _NETWORK_CODE.search(code) else None
+    if program == "perl":
+        for tok in args:
+            m = _PERL_MODULE_FLAG.match(tok)
+            if m and _NETWORK_CODE.search(m.group(1)):
+                return f"perl {tok}"
+    if program == "ruby":
+        for idx, tok in enumerate(args):
+            lib = ""
+            if tok == "-r" and idx + 1 < len(args):
+                lib = args[idx + 1]
+            else:
+                m = _RUBY_REQUIRE_FLAG.match(tok)
+                if m:
+                    lib = m.group(1)
+            if lib and _NETWORK_CODE.search(lib):
+                return f"ruby -r {lib}"
     for idx, tok in enumerate(args):
         if tok in _INLINE_FLAGS and idx + 1 < len(args):
             code = " ".join(args[idx + 1 :])

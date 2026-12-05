@@ -242,3 +242,83 @@ def test_known_bypasses_are_not_caught_and_are_documented(command: str):
     # a variable or a compiled program does. This pins the limit so nobody
     # reads the denylist as isolation. Real isolation is the host sandbox.
     assert network_command_reason(command) is None
+
+
+MORE_BLOCKED = [
+    # N1: unknown long options on wrappers fail closed; env -S is rescanned
+    "sudo --user bob curl x",
+    "sudo --user=bob curl x",
+    "sudo --preserve-env curl x",
+    "env --unset A curl x",
+    "env --chdir /tmp curl x",
+    "env --ignore-environment curl x",
+    "xargs --max-args 1 curl",
+    "xargs --max-args=1 curl",
+    "timeout --foreground 5 curl x",
+    "timeout --signal=KILL 5 curl x",
+    "nice --adjustment=5 curl x",
+    "env -S 'curl http://x'",
+    "env -S'curl http://x'",
+    "env --split-string='wget http://x'",
+    "env --split-string 'wget http://x'",
+    "env -i -S 'FOO=1 curl x'",
+    "sudo --user bob env --unset A curl x",
+    # N2: -m only counts before -c; later -m is an argument to the code
+    "python3 -c 'import socket' -m x",
+    "python3 -c 'import urllib.request' -m pytest",
+    "python3 -m http.server",
+    "python3 -mhttp.server",
+    # N3: perl -M and ruby -r / open-uri / net-http / socket
+    "perl -MIO::Socket::INET -e 1",
+    "perl -MLWP::Simple -e 1",
+    "perl -MNet::FTP -e 1",
+    "perl -MHTTP::Tiny -e 1",
+    "perl -MSocket -e 1",
+    "ruby -e 'require \"open-uri\"; URI.open(\"http://x\")'",
+    "ruby -e 'require \"socket\"; TCPSocket.new(\"h\", 80)'",
+    "ruby -rnet/http -e 1",
+    "ruby -r net/http -e 1",
+    "ruby -ropen-uri -e 1",
+    "ruby -rsocket -e 1",
+]
+
+MORE_ALLOWED = [
+    "sudo --user bob ls",
+    "sudo --preserve-env ls -la",
+    "env --unset A ls",
+    "xargs --max-args 1 echo",
+    "timeout --foreground 5 sleep 1",
+    "env -S 'ls -la'",
+    "python3 -m pytest -c conf.ini",
+    "python3 -m json.tool f.json",
+    "perl -MList::Util=sum -e 'print sum(1,2)'",
+    "perl -MData::Dumper -e 1",
+    "ruby -e 'puts 1'",
+    "ruby -rjson -e 'puts 1'",
+]
+
+
+@pytest.mark.parametrize("command", MORE_BLOCKED)
+def test_review_nit_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", MORE_ALLOWED)
+def test_review_nit_non_network_commands_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# Shell expansion and encoding tricks the guard does not undo. Pinned so the
+# README claim stays true: these are NOT caught.
+EVASIONS = [
+    "curl${IFS}x",
+    "{curl,x}",
+    "$'\\x63url' x",
+    "/usr/bin/cu?l x",
+    "echo Y3VybCB4 | base64 -d | sh",
+]
+
+
+@pytest.mark.parametrize("command", EVASIONS)
+def test_expansion_and_encoding_evasions_are_not_caught(command: str):
+    assert network_command_reason(command) is None
