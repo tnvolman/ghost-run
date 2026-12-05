@@ -199,7 +199,7 @@ _NETWORK_CODE = re.compile(
     r"io::socket|open-uri|open_uri|uri\.open|net/(?:http|https|ftp|smtp|imap|pop|telnet)|\bnet::|http::tiny|www::|mojo::useragent|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
     r"invoke-webrequest|invoke-restmethod|webclient|"
     r"\bDeno\.(?:connect(?:Tls)?|listen(?:Tls|Datagram)?|resolveDns|serve)\b|"
-    r"(?:import|from)\s*\(?\s*['\"`]https?://)"
+    r"(?:import|from)\s*(?:\(\s*)?['\"`]https?://)"
 )
 # R reaches the network without a spawn: url(), readLines("http..."), httr, curl.
 # (socket* and download.file are already in _NETWORK_CODE.)
@@ -228,7 +228,7 @@ _PY_IMPORT_TAIL = re.compile(r"[^;\n]*")
 # pexpect and plumbum need no entry here: _PYTHON_SPAWN already matches the word.
 _PY_STRING_IMPORT = re.compile(
     r"\(\s*['\"`]subprocess['\"`]\s*[,)]|"
-    r"\(\s*['\"`]pty['\"`]\s*,?\s*\)\s*\.\s*spawn"
+    r"\(\s*['\"`]pty['\"`]\s*(?:,\s*)?\)\s*\.\s*spawn"
 )
 _PY_NAMES = re.compile(r"\w+|\*")
 _WORD = re.compile(r"\w+")
@@ -630,10 +630,17 @@ def _stage_is_bare_shell(toks: List[str], depth: int, budget: List[int]) -> bool
     program = _program_name(toks[0])
     if program in _SHELLS:
         return _is_bare_shell(toks[1:])
+    if program in (".", "source"):
+        # ``source /dev/stdin`` runs the pipe in the current shell.
+        operands = _strip_redirects(toks[1:])
+        return bool(operands) and operands[0] in _STDIN_PATHS
     if program not in _WRAPPERS:
         return False
     candidates, extras, capped = _wrapper_targets(program, toks[1:], budget)
     if capped:
+        return True
+    # ``pkexec``, ``doas -s`` and ``firejail`` with no program start a shell.
+    if program in ("pkexec", "doas", "firejail") and not any(candidates):
         return True
     # ``env -S 'sh -'`` and ``su -c sh`` hand a command line to the wrapper.
     for extra in extras:
@@ -1033,7 +1040,7 @@ def _check_tokens(
     if program == "find":
         return _check_find_exec(args, full, depth, budget)
 
-    base = re.sub(r"[0-9.]+$", "", program) if program.startswith("pip") else program
+    base = program.rstrip("0123456789.") if program.startswith("pip") else program
     if base in _NETWORK_SUBCOMMANDS:
         sub = _subcommand(base, args)
         if sub in _NETWORK_SUBCOMMANDS[base]:
@@ -1164,6 +1171,24 @@ def _code_looks_like_network(code: str, program: str = "") -> bool:
     if program in ("rscript", "r") and _R_SPAWN.search(code):
         return True
     return False
+
+
+def _program_family(program: str) -> str:
+    """The interpreter family ``_code_looks_like_network`` tells apart."""
+    if program.startswith(("python", "pypy")):
+        return "python"
+    if program in ("rscript", "r"):
+        return "r"
+    for family in ("perl", "ruby", "lua"):
+        if program.startswith(family):
+            return family
+    return "php" if program.startswith("php") else ""
+
+
+@functools.lru_cache(maxsize=32)
+def _stdin_code_looks_like_network(full: str, family: str) -> bool:
+    """Scan the whole command once per family, however many stages ask (``perl;`` x N)."""
+    return _code_looks_like_network(full, family)
 
 
 def _first_python_command(args: List[str]):
@@ -1536,13 +1561,16 @@ def _check_awk(
         # ``awk -f /dev/stdin <<< 'BEGIN{...}'`` and ``<<EOF`` heredocs: the
         # program text sits in the command itself. A heredoc body is scanned as
         # the whole command text (an over-approximation).
+        heredoc = False
         for idx, tok in enumerate(args):
             if tok == "<<<" and idx + 1 < len(args):
                 scripts.append(args[idx + 1])
             elif tok.startswith("<<<"):
                 scripts.append(tok[3:])
-            elif tok.startswith("<<") and not tok.startswith("<<<") and full:
-                scripts.append(full)
+            elif tok.startswith("<<"):
+                heredoc = True
+        if heredoc and full:
+            scripts.append(full)  # once, however many ``<<`` the command has
     cmd_vars = set()
     for value in assigns:
         name, sep, text = value.partition("=")
@@ -1641,13 +1669,15 @@ def _check_interpreter(program: str, args: List[str], full: str) -> Optional[str
         bundled = _bundled_inline_code(tok, args, idx + 1, program)
         if bundled is not None:
             return f"{program} {tok}" if _code_looks_like_network(bundled, program) else None
+    # Redirects are not script files, and ``/dev/stdin`` is stdin: the code still
+    # arrives on the pipe (``python3 2>&1 /dev/stdin``, ``perl < /dev/stdin``).
     positional = [
-        t for t in args
-        if (not t.startswith("-") or t == "-") and not re.match(r"^[0-9]*[<>]", t)
+        t for t in _strip_redirects(args)
+        if (not t.startswith("-") or t == "-") and t not in _STDIN_PATHS
     ]
     if not positional or positional == ["-"]:
         # Code arrives on stdin (pipe or heredoc): look at the whole command.
-        if _code_looks_like_network(full, program):
+        if _stdin_code_looks_like_network(full, _program_family(program)):
             return f"{program} (stdin)"
     return None
 

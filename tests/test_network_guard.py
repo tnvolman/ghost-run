@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from ghost_run import network
@@ -2059,3 +2061,159 @@ def test_round11_terminal_command_that_is_not_text_is_blocked():
     assert terminal_command_reason(("ls", "-la", "a b")) is None
     assert terminal_command_reason([]) is None
     assert terminal_command_reason("") is None
+
+
+def _stdin_interpreter_commands():
+    payloads = {
+        "python3": "import socket",
+        "pythonw": "import socket",
+        "perl": 'system("curl x")',
+        "node": 'require("net")',
+        "deno": "import 'https://x'",
+        "ruby": 'system("curl x")',
+        "php": 'system("curl x");',
+        "lua": 'os.execute("curl x")',
+        "Rscript": 'system("curl x")',
+    }
+    redirects = ["", "2>&1 ", "<&0 ", "0<&0 ", "2>/dev/null ", ">&2 "]
+    tails = [
+        "/dev/stdin", "< /dev/stdin", "</dev/stdin", "{fd}>&1", "/dev/fd/0", "/proc/self/fd/0",
+        "- < /dev/stdin", "-", "< /dev/fd/0", "",
+    ]
+    for program, payload in payloads.items():
+        for redirect in redirects:
+            for tail in tails:
+                yield f"echo '{payload}' | {program} {redirect}{tail}".replace("  ", " ")
+        yield f"printf '{payload}\\n' | {program} 2>&1 /dev/stdin"
+        yield f"echo '{payload}' | sudo {program} 2>&1 /dev/stdin"
+        yield f"echo '{payload}' |& {program} /dev/stdin"
+
+
+def test_n45_interpreters_that_read_the_pipe_through_redirects_and_stdin_paths_are_blocked():
+    commands = list(_stdin_interpreter_commands())
+    assert len(commands) > 500
+    allowed = [c for c in commands if network_command_reason(c) is None]
+    assert allowed == []
+
+
+def test_n45_interpreters_with_a_script_file_or_no_network_code_are_not_blocked():
+    for command in (
+        "echo 'import socket' | python3 script.py 2>&1",
+        "echo 'import socket' | python3 script.py < data.txt",
+        "echo 'system(\"curl x\")' | perl script.pl <&0",
+        "echo hi | python3 2>&1 /dev/stdin",
+        "echo hi | perl < /dev/stdin",
+        "python3 script.py < /dev/stdin",
+        "echo 'print(1)' | node {fd}>&1",
+        "python3 x.py 2>&1",
+    ):
+        assert network_command_reason(command) is None, command
+
+
+ROUND11_WRAPPER_BLOCKED = [
+    "echo 'curl x' | pkexec",
+    "echo 'curl x' | pkexec --user x",
+    "echo 'curl x' | doas",
+    "echo 'curl x' | doas -s",
+    "echo 'curl x' | firejail",
+    "echo 'curl x' | firejail --net=none",
+    "echo 'curl x' | source /dev/stdin",
+    "echo 'curl x' | . /dev/stdin",
+    "echo 'curl x' | . /dev/fd/0",
+    "echo 'curl x' | source /proc/self/fd/0 2>&1",
+    "echo 'curl x' | source < /dev/stdin /dev/stdin",
+]
+ROUND11_WRAPPER_ALLOWED = [
+    "pkexec --user curl ls",  # the user is "curl"; ``ls`` is the program
+    "echo 'curl x' | pkexec --user curl ls",
+    "echo ls | pkexec",
+    "echo ls | doas -s",
+    "echo 'curl x' | source file.sh",
+    "echo 'curl x' | . ./file.sh",
+    "echo 'curl x' | doas ls",
+    "echo 'curl x' | firejail ls",
+    "source ~/.profile",
+]
+
+
+@pytest.mark.parametrize("command", ROUND11_WRAPPER_BLOCKED)
+def test_round11_shell_starting_wrappers_and_source_read_the_pipe(command: str):
+    assert network_command_reason(command) is not None, command
+
+
+@pytest.mark.parametrize("command", ROUND11_WRAPPER_ALLOWED)
+def test_round11_wrappers_with_a_program_or_a_file_are_allowed(command: str):
+    assert network_command_reason(command) is None, command
+
+
+# --- Timing at the cap: nothing the guard analyzes may stall (Governor B-R10-1, N43, N44). ---
+
+_CAP = network._MAX_COMMAND_CHARS
+
+
+def _fill(unit: str, prefix: str = "", suffix: str = "") -> str:
+    count = (_CAP - len(prefix) - len(suffix)) // len(unit)
+    command = prefix + unit * count + suffix
+    assert len(command) <= _CAP
+    return command
+
+
+AT_THE_CAP = {
+    "import + whitespace": "python3 -c 'import" + " " * (_CAP - 40) + "'",
+    "from + whitespace": "node -e 'from" + " " * (_CAP - 40) + "'",
+    "import + paren + whitespace": "ruby -e 'import (" + " " * (_CAP - 40) + "'",
+    "pty string + whitespace": "python3 -c '(\"pty\"" + " " * (_CAP - 40) + "x'",
+    "php whitespace": "php -r 'from" + " " * (_CAP - 40) + "'",
+    "N43 heredocs": _fill("<<a ", "awk -f - ", "curl"),
+    "N43 heredocs, no tool": _fill("<<a ", "awk -f - "),
+    "N43 here-strings": _fill("<<<a ", "awk -f - "),
+    "N44 perl stages": _fill("perl;"),
+    "N44 node stages": _fill("node;"),
+    "N44 python stages": _fill("python3;"),
+    "N44 python dash stages": _fill("python3 - ;"),
+    "N44 piped perl stages": _fill("perl|"),
+    "N44 ruby stages": _fill("ruby\n"),
+    "N44 stdin-path stages": _fill("perl /dev/stdin;"),
+    "N44 redirect stages": _fill("python3 2>&1 <&0;"),
+    "pip version strip": "pip" + "1" * (_CAP - 16) + "x install",
+}
+
+
+@pytest.mark.parametrize("label", list(AT_THE_CAP))
+def test_nothing_under_the_cap_stalls_the_analysis(label: str):
+    command = AT_THE_CAP[label]
+    assert len(command) <= _CAP
+    _timed(lambda: network.network_text_match(command), 1.5, label)
+
+
+_STAGE_PROGRAMS = (
+    ["python3", "perl", "node", "deno", "ruby", "php", "lua", "Rscript", "bun", "pythonw"]
+    + ["awk", "mawk", "bash", "sh", "fish", "sudo", "env", "find", "xargs", "eval", "pkexec"]
+    + ["firejail", "doas", "source", ".", "nix-shell", "bwrap", "expect", "pip", "npm", "git"]
+)
+
+
+@pytest.mark.parametrize("separator", [";", "|", "&&", "\n", "||", "|&"])
+def test_a_flood_of_stages_of_any_known_program_stays_fast(separator: str):
+    # One program name per flood, ``name<sep>`` repeated to the cap.
+    slowest = 0.0
+    for name in _STAGE_PROGRAMS:
+        command = _fill(name + separator)
+        start = time.perf_counter()
+        network.network_text_match(command)
+        slowest = max(slowest, time.perf_counter() - start)
+        assert slowest < 2.0, f"{name!r} {separator!r}: {slowest:.2f} s"
+
+
+def test_a_regex_in_the_guard_cannot_backtrack_on_whitespace_around_an_optional_group():
+    import re
+
+    # ``\s*X?\s*`` splits a whitespace run every way that fits. No pattern may contain it.
+    ambiguous = re.compile(r"\\s[*+](?:\([^()]*\)|[^\\()\[]|\\.)\?\\s[*+]|\\s[*+]\\s[*+]")
+    # The detector finds both patterns that Governor and this round's audit caught.
+    assert ambiguous.search(r"(?:import|from)\s*\(?\s*['\"]")
+    assert ambiguous.search(r"\s*,?\s*\)")
+    assert not ambiguous.search(r"(?:import|from)\s*(?:\(\s*)?['\"]")
+    for name, value in vars(network).items():
+        if isinstance(value, re.Pattern):
+            assert not ambiguous.search(value.pattern), (name, value.pattern)
