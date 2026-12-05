@@ -10,8 +10,11 @@ sandboxing, a container or a VM).
 from __future__ import annotations
 
 import functools
+import os
 import re
 import shlex
+import subprocess
+import sys
 from typing import FrozenSet, List, Optional
 
 # Built-in Hermes tools that reach the network (or a remote browser).
@@ -304,7 +307,6 @@ def _subcommand(program: str, args: List[str]) -> str:
 
 def _split_pipelines(command: str) -> List[List[str]]:
     """Split *command* into pipelines (stages joined only by ``|``)."""
-    command = command.replace("\\\n", " ")
     pipelines: List[List[str]] = []
     pipeline: List[str] = []
     buf: List[str] = []
@@ -330,12 +332,21 @@ def _split_pipelines(command: str) -> List[List[str]]:
             if c == "'":
                 quote = ""
         elif quote == '"':
-            buf.append(c)
-            if c == "\\" and i + 1 < n:
+            # A backslash-newline joins lines here, but stays literal in '...'.
+            if c == "\\" and i + 1 < n and command[i + 1] == "\n":
+                buf.append(" ")
+                i += 1
+            elif c == "\\" and i + 1 < n:
+                buf.append(c)
                 i += 1
                 buf.append(command[i])
-            elif c == '"':
-                quote = ""
+            else:
+                buf.append(c)
+                if c == '"':
+                    quote = ""
+        elif c == "\\" and i + 1 < n and command[i + 1] == "\n":
+            buf.append(" ")
+            i += 1
         elif c == "\\" and i + 1 < n:
             buf.append(c)
             i += 1
@@ -1224,7 +1235,9 @@ _AWK_STR_BODY = re.compile(r'[^"\\\n]*')
 _AWK_RE_BODY = re.compile(r"[^/\\\n\[]*")
 _AWK_BRACKET_BODY = re.compile(r"[^\]\\\n]*")
 # After these words a ``/`` starts a regex; after any other word it divides.
-_AWK_REGEX_AFTER = frozenset({"print", "printf", "return", "else", "do", "in", "if", "while", "for"})
+_AWK_REGEX_AFTER = frozenset(
+    {"print", "printf", "return", "else", "do", "case", "in", "if", "while", "for"}
+)
 _AWK_CONTROL = frozenset({"if", "while", "for"})
 _SLASH_DIVIDES, _SLASH_REGEX, _SLASH_UNSURE = range(3)
 
@@ -1249,10 +1262,18 @@ def _awk_lex(script: str):
     while i < n:
         c = script[i]
         if c in " \t\r\n":
-            i = _AWK_SPACE.match(script, i).end()
+            end = _AWK_SPACE.match(script, i).end()
+            if script.find("\n", i, end) >= 0:
+                # A newline ends the statement, so the next ``/`` opens a regex.
+                mode = _SLASH_REGEX
+                if i > 0 and script[i - 1] == "\\":
+                    uncertain = True  # an awk line continuation: read it as a break
+            i = end
             continue
         if c == "#":
             j = script.find("\n", i)
+            if 0 < j and script[j - 1] == "\\":
+                uncertain = True  # awks differ on a comment that ends in a backslash
             i = n if j < 0 else j
             continue
         start = i
@@ -1391,14 +1412,29 @@ def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
         kind, s, e = toks[index]
         return kind == _K_WORD and script[s:e] == "getline"
 
+    def is_paren(index: int, char: str) -> bool:
+        kind, s, _ = toks[index]
+        return kind == _K_OTHER and script[s] == char
+
+    def before(index: int) -> int:
+        """Index of the token before *index*, looking through ``(``: ``| ("curl x")``."""
+        index -= 1
+        while index >= 0 and is_paren(index, "("):
+            index -= 1
+        return index
+
     def piped_to(index: int) -> bool:
-        return index > 0 and toks[index - 1][0] == _K_PIPE
+        prev = before(index)
+        return prev >= 0 and toks[prev][0] == _K_PIPE
 
     def piped_from(index: int) -> bool:
+        after = index + 1
+        while after < count and is_paren(after, ")"):
+            after += 1
         return (
-            index + 2 < count
-            and toks[index + 1][0] == _K_PIPE
-            and is_getline(index + 2)
+            after + 1 < count
+            and toks[after][0] == _K_PIPE
+            and is_getline(after + 1)
         )
 
     for idx, (kind, s, e) in enumerate(toks):
@@ -1406,13 +1442,14 @@ def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
             continue
         body = script[s:e]
         tool_in = bool(_SPAWN_TOOL.search(body)) or "/inet/" in body
+        eq = before(idx)
         if (
             tool_in
-            and idx >= 2
-            and toks[idx - 1][0] == _K_EQ
-            and toks[idx - 2][0] == _K_WORD
+            and eq >= 1
+            and toks[eq][0] == _K_EQ
+            and toks[eq - 1][0] == _K_WORD
         ):
-            cmd_vars.add(script[toks[idx - 2][1] : toks[idx - 2][2]])
+            cmd_vars.add(script[toks[eq - 1][1] : toks[eq - 1][2]])
         if not (piped_to(idx) or piped_from(idx)):
             continue
         if tool_in:
@@ -1696,24 +1733,75 @@ def is_network_tool(tool_name: str) -> bool:
     return False
 
 
-def network_command_reason(command: str) -> Optional[str]:
-    """Return a block reason if *command* looks network-touching, else None.
+# ---------------------------------------------------------------------------
+# Watchdog. Python's ``re`` holds the GIL for the whole of one search, so a
+# worker *thread* cannot be abandoned and a timer cannot interrupt it. The
+# analysis therefore runs in a separate interpreter process that the caller
+# kills when the budget runs out. A timeout, a crash and a malformed reply all
+# BLOCK the command: the guard never answers "allow" because it ran out of time.
+# ---------------------------------------------------------------------------
 
-    Best-effort: see the module docstring. A ``None`` result does not mean the
-    command cannot reach the network.
+_WATCHDOG_SECONDS = 2.0
+_WORKER_PREFIX = "GHOST-RUN-RESULT:"
+
+
+def _worker_command() -> List[str]:
+    """Argv for the analysis process: this file, run as a script, isolated."""
+    return [sys.executable, "-I", "-S", os.path.abspath(__file__), "--worker"]
+
+
+def _run_in_worker(
+    command: str,
+    seconds: Optional[float] = None,
+    argv: Optional[List[str]] = None,
+) -> str:
+    """Run the network analysis in a worker process under a wall-clock budget.
+
+    Returns the label of the first network-looking command, ``""`` for none,
+    ``"analysis-timeout"`` when the budget ran out (the worker is killed), or
+    ``"guard-error"`` when the worker could not start, crashed or answered
+    with anything but one result line.
     """
-    if not command or not isinstance(command, str):
-        return None
+    budget = _WATCHDOG_SECONDS if seconds is None else seconds
     try:
-        hit = network_text_match(command)
+        done = subprocess.run(
+            argv or _worker_command(),
+            input=command.encode("utf-8", "surrogatepass"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=budget,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "analysis-timeout"
     except Exception:
-        hit = "guard-error"
+        return "guard-error"
+    lines = done.stdout.decode("utf-8", "replace").splitlines()
+    if done.returncode != 0 or len(lines) != 1 or not lines[0].startswith(_WORKER_PREFIX):
+        return "guard-error"
+    return lines[0][len(_WORKER_PREFIX) :]
+
+
+def _worker_main() -> int:
+    command = sys.stdin.buffer.read().decode("utf-8", "surrogatepass")
+    hit = network_text_match(command) or ""
+    sys.stdout.write(_WORKER_PREFIX + hit.replace("\n", " ") + "\n")
+    return 0
+
+
+def _reason_for(command: str, hit: str) -> Optional[str]:
+    """Turn an analysis label into the block message (None when there is no hit)."""
     if hit == "command-too-long":
         return (
             f"ghost-run: blocked a {len(command)}-character shell command while Ghost "
-            f"Mode is on (the network guard analyzes at most {_MAX_COMMAND_CHARS} "
-            "characters; split the command or turn Ghost Mode off): "
-            f"{command[:120]!r}..."
+            f"Mode is on (the network guard analyzes at most {_MAX_COMMAND_CHARS:,} "
+            "characters; split the command or turn Ghost Mode off)"
+        )
+    if hit == "analysis-timeout":
+        return (
+            "ghost-run: blocked a shell command while Ghost Mode is on (the network "
+            f"guard could not finish analyzing it within {_WATCHDOG_SECONDS:g} seconds; "
+            "simplify or split the command, or turn Ghost Mode off)"
         )
     if hit:
         return (
@@ -1721,3 +1809,53 @@ def network_command_reason(command: str) -> Optional[str]:
             f"is on ({hit}): {command!r}"
         )
     return None
+
+
+def _command_reason_in_process(command: str) -> Optional[str]:
+    """The analysis alone, with no watchdog. For tests and the worker's own use."""
+    if not command or not isinstance(command, str):
+        return None
+    try:
+        hit = network_text_match(command)
+    except Exception:
+        hit = "guard-error"
+    return _reason_for(command, hit or "")
+
+
+def network_command_reason(command: str) -> Optional[str]:
+    """Return a block reason if *command* looks network-touching, else None.
+
+    Every entry point (``hooks.py``, ``middleware.py``) calls this. The analysis
+    runs in a worker process under a wall-clock budget (``_WATCHDOG_SECONDS``);
+    a command that is too long, or whose analysis times out or errors, is
+    blocked. Best-effort: see the module docstring. A ``None`` result does not
+    mean the command cannot reach the network.
+    """
+    if not command or not isinstance(command, str):
+        return None
+    if len(command) > _MAX_COMMAND_CHARS:
+        return _reason_for(command, "command-too-long")
+    return _reason_for(command, _run_in_worker(command))
+
+
+def terminal_command_reason(command: object) -> Optional[str]:
+    """Block reason for the ``command`` argument of a terminal call.
+
+    A string is analyzed. A list or tuple of strings is an argv: it is joined
+    with ``shlex.join`` and analyzed. Anything else (bytes, a number, a dict,
+    ``None``) cannot be analyzed, so it is blocked rather than skipped.
+    """
+    if isinstance(command, str):
+        return network_command_reason(command)
+    if isinstance(command, (list, tuple)) and all(isinstance(a, str) for a in command):
+        return network_command_reason(shlex.join(command)) if command else None
+    return (
+        "ghost-run: blocked a terminal command that is not text "
+        f"(got {type(command).__name__}) while Ghost Mode is on"
+    )
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--worker"]:
+        raise SystemExit(_worker_main())
+    raise SystemExit("usage: network.py --worker (reads one shell command on stdin)")

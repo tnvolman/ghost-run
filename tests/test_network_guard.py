@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from ghost_run import network
-from ghost_run.network import network_command_reason
+from ghost_run.network import _command_reason_in_process as network_command_reason
 
 
 @pytest.fixture
@@ -1671,8 +1671,9 @@ def test_command_length_cap_blocks_with_a_clear_message():
     over = at_cap + "a"
     reason = network_command_reason(over)
     assert reason is not None
-    assert "ghost-run: blocked" in reason and str(len(over)) in reason and str(cap) in reason
-    assert len(reason) < 1000, "the message must not echo the whole command"
+    assert "ghost-run: blocked" in reason and str(len(over)) in reason and f"{cap:,}" in reason
+    assert len(reason) < 400, "the message must not echo the command"
+    assert "echo aaaa" not in reason
     assert module.network_text_match(over) == "command-too-long"
     # A benign command over the cap is blocked, and so is one hiding a tool name.
     assert network_command_reason("python3 -c 'print(1)' " + "#" * cap) is not None
@@ -1933,3 +1934,128 @@ def test_round10_pins_from_mutation_survivors():
     assert network_command_reason("nix-shell -p curl --run 'ls'") is None
     # Concatenation is not an assignment: ``print a "curl x"`` does not make ``a`` a command variable.
     assert network_command_reason("awk 'BEGIN{a b \"curl x\"; print 1 | a}'") is None
+
+
+# ---------------------------------------------------------------------------
+# Round 11 (Evan N45-N49, Sentinel S5-S8, Governor D6)
+# ---------------------------------------------------------------------------
+
+ROUND11_AWK_BLOCKED = [
+    # S5: backslash-newline is literal inside '...', so a comment ending in \ ends at the newline.
+    "awk 'BEGIN{# \\\nprint 1 | \"curl x\"}'",
+    "awk 'BEGIN{# x\\\\\nprint 1 | \"curl x\"}'",
+    "awk 'BEGIN{# x\\\\\\\nprint 1 | \"curl x\"}'",
+    "awk 'BEGIN{#\\\nprint 1 | \"curl x\"}'",
+    "awk 'BEGIN{# a\\\n# b\\\nprint 1 | \"curl x\"}'",
+    "awk '# \\\nBEGIN{\"curl x\" | getline v}'",
+    "awk 'BEGIN{# \\\nc = \"curl x\"; c | getline v}'",
+    "awk 'BEGIN{# \\\nc = \"curl x\"; print 1 | c}'",
+    "mawk 'BEGIN{# \\\nprint 1 | \"curl x\"}'",
+    # N46: a newline ends the statement, so the next / opens a regex.
+    "awk 'NR==1\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk 'x\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk 'a[1]\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk '{n++}\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk '(x)\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk '1\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk '\"s\"\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk '/a/\n/\"/{print | \"curl x\"} /\"/' f",
+    "awk 'x++\n/\"/{print | \"curl x\"} /\"/' f",
+    # N46: gawk switch/case takes a regex.
+    "gawk '{switch (x) {case /\"/: print | \"curl x\"; break}} /\"/' f",
+    "gawk '{switch (x) {case /\"/: print | \"curl x\"; break}} /\"/' f",
+    # N49: every regex keyword. Each shape hides the pipe if the keyword is read as a divide.
+    "awk '{if (a) n++; else /\"/; print | \"curl x\"; /\"/}' f",
+    "awk '{printf /\"/; print | \"curl x\"; /\"/}' f",
+    "awk 'function f(){return /\"/} BEGIN{print | \"curl x\"} /\"/' f",
+    "awk '{do /\"/; while (x); print | \"curl x\"; /\"/}' f",
+    "awk '{if (/\"/) print | \"curl x\"; if (/\"/) n}' f",
+    "awk '{while (/\"/) n; print | \"curl x\"; /\"/}' f",
+    "awk '{for (;/\"/;) n; print | \"curl x\"; /\"/}' f",
+    "awk '{print /\"/; print | \"curl x\"; /\"/}' f",
+    # N47: a command in parentheses.
+    "awk 'BEGIN{(\"curl x\") | getline r}'",
+    "awk 'BEGIN{print \"x\" | (\"curl x\")}'",
+    "awk 'BEGIN{c = (\"curl x\"); c | getline}'",
+    "awk 'BEGIN{c = ((\"curl x\")); print 1 | c}'",
+    "awk 'BEGIN{print 1 |& (\"curl x\")}'",
+    "awk 'BEGIN{((\"curl x\")) | getline r}'",
+]
+
+ROUND11_AWK_ALLOWED = [
+    "awk 'BEGIN{# \\\nprint 1 | \"sort\"}'",
+    "awk 'BEGIN{print (\"a\") | \"sort\"}'",
+    "awk 'NR==1\n/\"/{print | \"sort\"} /\"/' f",
+    "awk 'BEGIN{x = (\"hello\"); print x | \"cat\"}'",
+    "awk '{if (a) n++; else /\"/; print | \"sort\"; /\"/}' f",
+    "awk '{print /\"/; print | \"sort\"}' f",
+    "gawk '{switch (x) {case /\"/: print | \"sort\"; break}}' f",
+]
+
+
+@pytest.mark.parametrize("command", ROUND11_AWK_BLOCKED)
+def test_round11_awk_programs_that_run_a_tool_are_blocked(command: str):
+    assert network_command_reason(command) is not None, command
+
+
+@pytest.mark.parametrize("command", ROUND11_AWK_ALLOWED)
+def test_round11_awk_programs_without_a_tool_are_allowed(command: str):
+    assert network_command_reason(command) is None, command
+
+
+def test_backslash_newline_is_a_join_outside_single_quotes_only():
+    from ghost_run.network import _split_pipelines
+
+    assert _split_pipelines("curl \\\nx") == [["curl  x"]]
+    assert _split_pipelines('echo "a \\\nb"') == [['echo "a  b"']]
+    assert _split_pipelines("echo 'a \\\nb'") == [["echo 'a \\\nb'"]]
+    assert network_command_reason("cu\\\nrl x") is None  # ``curlx`` in a shell
+    assert network_command_reason("curl \\\n x") is not None
+    assert network_command_reason('echo "ok" \\\n | sh') is None
+
+
+def test_awk_lexer_resets_at_a_newline_and_flags_a_continuation_backslash():
+    from ghost_run.network import _awk_lex
+
+    def regexes(program):
+        tokens, uncertain = _awk_lex(program)
+        return [program[s:e] for kind, s, e in tokens if kind == 1], uncertain
+
+    assert regexes('x\n/"/ { y } /"/') == (['/"/', '/"/'], False)
+    assert regexes('x / 2 / 3') == ([], False)
+    assert regexes('x \\\n / 2 / 3')[1] is True
+    assert _awk_lex("BEGIN { # \\\n print }")[1] is True
+    assert _awk_lex("BEGIN { # ok\n print }")[1] is False
+
+
+GAWK_AND_MAWK_GAPS = [
+    # S7 and the README: a command held anywhere but a plain variable is not followed.
+    "awk 'BEGIN{c[1]=\"curl x\"; c[1] | getline x}'",
+    "c='curl x' awk 'BEGIN{system(ENVIRON[\"c\"])}'",
+    "c='curl x' awk 'BEGIN{ENVIRON[\"c\"] | getline x}'",
+    "awk 'BEGIN{print 1 | ENVIRON[\"c\"]}'",
+    "awk 'BEGIN{system(ARGV[1])}' 'curl x'",
+    "awk 'BEGIN{ARGV[1] | getline x}' 'curl x'",
+    "awk 'BEGIN{print 1 | ARGV[1]}' 'curl x'",
+    "awk 'BEGIN{print 1 | sprintf(\"%s x\", \"curl\")}'",
+    "echo 'curl x' | env -S \"sh -c 'read x; eval \\$x'\"",
+]
+
+
+@pytest.mark.parametrize("command", GAWK_AND_MAWK_GAPS)
+def test_round11_documented_awk_and_env_gaps_stay_documented(command: str):
+    # Pinned so a change in behavior forces the README and plugin.yaml to change too.
+    assert network_command_reason(command) is None, command
+
+
+def test_round11_terminal_command_that_is_not_text_is_blocked():
+    from ghost_run.network import terminal_command_reason
+
+    for bad in (b"curl x", 7, None, {"cmd": "curl x"}, ["curl", 1], object()):
+        reason = terminal_command_reason(bad)
+        assert reason and "not text" in reason, bad
+    assert terminal_command_reason(["curl", "x"]) is not None
+    assert terminal_command_reason(["sh", "-c", "curl x"]) is not None
+    assert terminal_command_reason(("ls", "-la", "a b")) is None
+    assert terminal_command_reason([]) is None
+    assert terminal_command_reason("") is None

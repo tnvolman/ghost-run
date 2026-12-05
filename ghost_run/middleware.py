@@ -6,7 +6,7 @@ import copy
 import re
 from typing import Any, Dict, Optional, Set
 
-from .network import bypass_tool_reason, is_network_tool, network_command_reason
+from .network import bypass_tool_reason, is_network_tool, terminal_command_reason
 from .paths import remap_to_ghost
 from .state import get_state, set_pending_block
 
@@ -183,11 +183,12 @@ def on_tool_request(
 
     elif tool_name == "terminal":
         command = new_args.get("command")
-        if isinstance(command, str):
-            net = network_command_reason(command)
+        if "command" in new_args:
+            net = terminal_command_reason(command)
             if net:
                 _queue_block(net, call_id)
                 return None
+        if isinstance(command, str):
             rewritten = _remap_command_paths(command, state.real_root, state.ghost_root)
             if rewritten != command:
                 new_args["command"] = rewritten
