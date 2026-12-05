@@ -109,9 +109,12 @@ def slash_ghost(raw_args: str) -> str:
     if cmd == "discard":
         return discard_session(get_state())
     if cmd == "apply":
-        paths = parts[1:]
+        paths = [p for p in parts[1:] if p != "--all"]
+        all_flag = "--all" in parts[1:]
+        if all_flag and paths:
+            return "ghost-run: use either --all or explicit paths, not both. Nothing was applied."
         try:
-            actions = apply_paths(get_state(), paths or None)
+            actions = apply_paths(get_state(), paths or None, all_changes=all_flag)
         except RuntimeError as exc:
             return str(exc)
         return "Applied:\n" + "\n".join(f"  {a}" for a in actions)
@@ -125,7 +128,7 @@ def slash_ghost(raw_args: str) -> str:
             "A query-string token is ignored and does not authenticate."
         )
     return (
-        "Usage: /ghost on|off|status|diff|verify|apply [paths...]|discard|ui\n"
+        "Usage: /ghost on|off|status|diff|verify|apply <paths...>|apply --all|discard|ui\n"
         f"Unknown subcommand: {cmd!r}"
     )
 
@@ -153,12 +156,18 @@ def setup_cli(subparser: argparse.ArgumentParser) -> None:
     sub.add_parser("discard", help="Delete the ghost sandbox and turn off")
 
     apply_p = sub.add_parser(
-        "apply", help="Copy selected (or all) ghost changes onto the real folder"
+        "apply", help="Copy selected (or, with --all, every) ghost change onto the real folder"
     )
     apply_p.add_argument(
         "paths",
         nargs="*",
-        help="Relative paths to apply (default: every change in the diff)",
+        help="Relative paths to apply (with no paths and no --all, nothing is applied)",
+    )
+    apply_p.add_argument(
+        "--all",
+        action="store_true",
+        dest="all_changes",
+        help="Apply every change in the current diff",
     )
 
     on_p = sub.add_parser("on", help="Enable Ghost Mode for the current directory")
@@ -207,8 +216,12 @@ def handle_cli(args: argparse.Namespace) -> None:
         return
     if action == "apply":
         paths = getattr(args, "paths", None) or []
+        all_flag = bool(getattr(args, "all_changes", False))
+        if all_flag and paths:
+            print("ghost-run: use either --all or explicit paths, not both. Nothing was applied.")
+            return
         try:
-            actions = apply_paths(get_state(), paths or None)
+            actions = apply_paths(get_state(), paths or None, all_changes=all_flag)
         except RuntimeError as exc:
             print(exc)
             return

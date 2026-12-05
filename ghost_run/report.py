@@ -75,7 +75,7 @@ def render_html(report: DiffReport) -> str:
   <p class="note">
     Prefer the interactive pane: <code>hermes ghost ui</code> (localhost) or the
     Desktop <code>plugin.js</code> pane (checkboxes, badges, Apply selected / Discard).
-    CLI: <code>hermes ghost apply [paths...]</code> / <code>hermes ghost discard</code>.
+    CLI: <code>hermes ghost apply &lt;paths...&gt;</code> or <code>hermes ghost apply --all</code> / <code>hermes ghost discard</code>.
   </p>
 </body>
 </html>

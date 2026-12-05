@@ -40,7 +40,7 @@ def register(ctx) -> None:
         "ghost",
         slash_ghost,
         description="Ghost Run dry-run mode: on|off|status|diff|verify|apply|discard|ui",
-        args_hint="on|off|status|diff|verify|apply [paths...]|discard|ui",
+        args_hint="on|off|status|diff|verify|apply <paths...|--all>|discard|ui",
     )
     ctx.register_cli_command(
         "ghost",
