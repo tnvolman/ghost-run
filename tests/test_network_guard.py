@@ -236,6 +236,7 @@ KNOWN_BYPASSES = [
     "bash <<< 'curl x'",
     "perl -e 'system(\"c\".\"url x\")'",
     "python3 -c \"import os;os.system('c'+'url x')\"",
+    "python3 -c 'import os; getattr(os, \"sys\"+\"tem\")(\"curl x\")'",
 ]
 
 
@@ -705,3 +706,148 @@ _A64DE14_STILL_BLOCKED = ROUND5_BLOCKED
 @pytest.mark.parametrize("command", _A64DE14_STILL_BLOCKED)
 def test_a64de14_block_cases_still_block(command: str):
     assert network_command_reason(command) is not None, f"regression, no longer blocked: {command!r}"
+
+
+# Every command the f7093a2 / round-6 suite already required to be blocked
+# must still be blocked after the round-7 walk.
+_A4F7B9F_STILL_BLOCKED = ROUND6_BLOCKED
+
+
+@pytest.mark.parametrize("command", _A4F7B9F_STILL_BLOCKED)
+def test_a4f7b9f_block_cases_still_block(command: str):
+    assert network_command_reason(command) is not None, f"regression, no longer blocked: {command!r}"
+
+
+
+def _assert_cap_blocks(command: str, monkeypatch, **caps):
+    import threading
+    import time
+
+    import ghost_run.network as net
+
+    for name, value in caps.items():
+        monkeypatch.setattr(net, name, value)
+    result = []
+
+    def run():
+        result.append(network_command_reason(command))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(0.5)
+    assert not thread.is_alive(), "wrapper parse stalled with the remaining cap in place"
+    assert result and result[0] is not None
+    assert "wrapper-parse-limit" in result[0]
+
+
+def test_depth_cap_alone_fails_closed(monkeypatch):
+    """Nested sudo --a padding hits _MAX_DEPTH even when state/work caps are raised."""
+    _assert_cap_blocks(
+        "sudo --a " * 200 + "ls",
+        monkeypatch,
+        _MAX_WRAPPER_STATES=10**9,
+        _MAX_WRAPPER_WORK=10**9,
+    )
+
+
+def test_work_cap_alone_fails_closed(monkeypatch):
+    """One sudo plus many unknown long options hits _MAX_WRAPPER_WORK alone."""
+    _assert_cap_blocks(
+        "sudo " + "--a " * 200 + "ls",
+        monkeypatch,
+        _MAX_DEPTH=10**9,
+        _MAX_WRAPPER_STATES=10**9,
+    )
+
+
+def test_state_cap_alone_fails_closed(monkeypatch):
+    """The same flat shape hits _MAX_WRAPPER_STATES when work and depth are raised."""
+    _assert_cap_blocks(
+        "sudo " + "--a " * 200 + "ls",
+        monkeypatch,
+        _MAX_DEPTH=10**9,
+        _MAX_WRAPPER_WORK=10**9,
+    )
+
+# --- Round 7 (docs honesty, pipe-to-shell, wrappers, interpreter APIs) ---
+
+ROUND7_BLOCKED = [
+    # N16 / Governor 2: pipe-to-shell with value flags and wrappers
+    "echo 'curl x' | bash -o pipefail",
+    "echo 'curl x' | bash -euo pipefail",
+    "echo 'curl x' | bash -O extglob",
+    "echo 'curl x' | bash --rcfile /dev/null",
+    "echo 'curl x' | env bash",
+    "echo 'curl x' | sudo bash",
+    "echo 'curl x' | bash -s -- a b",
+    "echo 'curl x' | env bash -euo pipefail",
+    "echo 'curl x' | sudo bash -euo pipefail",
+    # Governor 1: wrapper value flags
+    "stdbuf -o L bash -c 'curl x'",
+    "exec -a x bash -c 'curl x'",
+    # Governor 3: more shells
+    "csh -c 'curl x'",
+    "tcsh -c 'curl x'",
+    "rbash -c 'curl x'",
+    "fish -c 'curl x'",
+    # N18: sudo -s/-i, su -c, script -c, strace, chroot, awk system
+    "sudo -s 'curl x'",
+    "sudo -i 'curl x'",
+    "su -c 'curl x'",
+    "script -c 'curl x'",
+    "script -qc 'curl x'",
+    "strace curl x",
+    "chroot / curl x",
+    "awk 'BEGIN{system(\"curl x\")}'",
+    # N15: python spawn aliases and extra APIs
+    "python3 -c '__import__(\"os\").system(\"curl x\")'",
+    "python3 -c 'from os import system as s; s(\"curl x\")'",
+    "python3 -c 'import pty; pty.spawn([\"curl\",\"x\"])'",
+    "python3 -c 'import os; os.posix_spawn(\"/usr/bin/curl\", [\"curl\",\"x\"])'",
+    "python3 -c 'import ctypes; ctypes.CDLL(None).system(b\"curl x\")'",
+    "python3 -c 'import asyncio; asyncio.create_subprocess_exec(\"curl\",\"x\")'",
+    "python3 -c 'import asyncio; asyncio.create_subprocess_shell(\"curl x\")'",
+    # Governor 4 / N17: ruby/php/lua/node/bun
+    "ruby -e '%x(curl x)'",
+    "ruby -e '%x{curl x}'",
+    "ruby -e 'IO.popen(\"curl x\")'",
+    "ruby -e 'spawn(\"curl x\")'",
+    "php -r 'popen(\"curl x\",\"r\");'",
+    "php -r 'proc_open(\"curl x\", [], $p);'",
+    "lua -e 'io.popen(\"curl x\")'",
+    "node -e \"require('dns')\"",
+    "node -e \"import('https')\"",
+    "bun -e \"fetch('http://x')\"",
+]
+
+ROUND7_ALLOWED = [
+    "echo ls | sh",
+    "echo ls | bash",
+    "echo ls | bash -euo pipefail",
+    "echo ls | env bash",
+    "sudo -s 'ls'",
+    "su -c 'ls'",
+    "script -c 'ls'",
+    "strace ls",
+    "chroot / ls",
+    "awk 'BEGIN{print 1}'",
+    "bun test",
+    "bash script.sh",
+    "bash -lc 'npm test'",
+    "sh -c 'make'",
+    "bash -e -c 'pytest'",
+    "bash -euo pipefail script.sh",
+    "python3 -c 'print(1)'",
+    "perl -e 'system(\"ls\")'",
+    "git status",
+]
+
+
+@pytest.mark.parametrize("command", ROUND7_BLOCKED)
+def test_round7_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND7_ALLOWED)
+def test_round7_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"

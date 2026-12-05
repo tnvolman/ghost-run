@@ -106,7 +106,7 @@ _WRAPPERS: FrozenSet[str] = frozenset(
     {
         "sudo", "doas", "env", "command", "builtin", "time", "nohup", "exec",
         "nice", "ionice", "timeout", "stdbuf", "setsid", "xargs", "watch", "chronic",
-        "busybox", "parallel",
+        "busybox", "parallel", "su", "script", "strace", "chroot",
     }
 )
 _WRAPPER_VALUE_OPTS = {
@@ -118,8 +118,21 @@ _WRAPPER_VALUE_OPTS = {
     "timeout": {"-s", "-k"},
     "xargs": {"-n", "-P", "-I", "-L", "-s", "-d", "-a", "-E"},
     "watch": {"-n", "-d"},
+    "stdbuf": {"-i", "-o", "-e"},
+    "exec": {"-a"},
+    "su": {"-c", "-s", "--command", "--shell"},
+    "script": {"-c", "--command"},
+    "strace": {"-e", "-o", "-p", "-s", "-S", "-u", "-P", "-a"},
+    "chroot": {"-u", "-g", "--userspec", "--groups"},
 }
-_SHELLS: FrozenSet[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish", "ash"})
+# -c on su/script is a command *string*, scanned like env -S.
+_WRAPPER_COMMAND_OPTS = {
+    "su": frozenset({"-c", "--command"}),
+    "script": frozenset({"-c", "--command"}),
+}
+_SHELLS: FrozenSet[str] = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "rbash", "csh", "tcsh",
+})
 _KEYWORDS: FrozenSet[str] = frozenset(
     {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}", "fi", "done"}
 )
@@ -138,8 +151,9 @@ _NETWORK_PY_MODULES = (
 _NETWORK_CODE = re.compile(
     r"(?i)(urllib|urlopen|requests\b|httpx|aiohttp|http\.client|http\.server|"
     r"socket|smtplib|ftplib|telnetlib|imaplib|poplib|paramiko|websocket|"
-    r"xmlhttprequest|\bfetch\s*\(|require\(['\"](?:node:)?(?:https?|net|tls|dgram)['\"]\)|"
-    r"from\s+['\"](?:node:)?(?:https?|net|tls|dgram)['\"]|net/http|net::http|lwp|"
+    r"xmlhttprequest|\bfetch\s*\(|require\(['\"](?:node:)?(?:https?|net|tls|dgram|dns)['\"]\)|"
+    r"import\(\s*['\"](?:node:)?(?:https?|net|tls|dgram|dns)['\"]|"
+    r"from\s+['\"](?:node:)?(?:https?|net|tls|dgram|dns)['\"]|net/http|net::http|lwp|"
     r"io::socket|open-uri|open_uri|uri\.open|net/(?:http|https|ftp|smtp|imap|pop|telnet)|\bnet::|http::tiny|www::|mojo::useragent|file_get_contents\s*\(\s*['\"]https?|curl_init|fsockopen|"
     r"invoke-webrequest|invoke-restmethod|webclient)"
 )
@@ -147,7 +161,13 @@ _NETWORK_CODE = re.compile(
 # Two independent searches: a spawn API anywhere in the snippet, and a
 # network tool name anywhere in the same snippet. There is no distance window.
 _SPAWN_CALL = re.compile(
-    r"(?i)(?:os\.(?:system|popen|execv[pe]?|spawn[a-z]*)|subprocess\.\w+|child_process\b)"
+    r"(?i)(?:os\.(?:system|popen|execv[pe]?|posix_spawn|spawn[a-z]*)|subprocess\.\w+|child_process\b|"
+    r"pty\.spawn|asyncio\.create_subprocess_\w+)"
+)
+_PYTHON_SPAWN = re.compile(
+    r"(?i)(?:os\.(?:system|popen|execv[pe]?|posix_spawn|spawn[a-z]*)|subprocess\.\w+|"
+    r"pty\.spawn|ctypes\b|asyncio\.create_subprocess_\w+|\bsystem\b|\bpopen\b|\bPopen\b|"
+    r"\bposix_spawn\b)"
 )
 _SPAWN_TOOL = re.compile(
     r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b"
@@ -329,6 +349,37 @@ def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
             elif wrapper == "env" and tok.startswith("-S") and len(tok) > 2 and not tok.startswith("--"):
                 extras.append(tok[2:])
                 i += 1
+            elif wrapper in _WRAPPER_COMMAND_OPTS and (
+                tok in _WRAPPER_COMMAND_OPTS[wrapper]
+                or tok.split("=", 1)[0] in _WRAPPER_COMMAND_OPTS[wrapper]
+            ):
+                if "=" in tok and tok.startswith("--"):
+                    extras.append(tok.split("=", 1)[1])
+                    i += 1
+                elif i + 1 < len(args):
+                    extras.append(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            elif (
+                wrapper in _WRAPPER_COMMAND_OPTS
+                and tok.startswith("-")
+                and not tok.startswith("--")
+                and any(ch == "c" for ch in tok[1:])
+                and "-c" in _WRAPPER_COMMAND_OPTS[wrapper]
+            ):
+                # Clustered -qc: the command is the rest of the cluster or the next token.
+                chars = tok[1:]
+                pos = chars.find("c")
+                rest = chars[pos + 1 :]
+                if rest:
+                    extras.append(rest)
+                    i += 1
+                elif i + 1 < len(args):
+                    extras.append(args[i + 1])
+                    i += 2
+                else:
+                    i += 1
             elif tok in value_opts:
                 i += 2
             elif tok.startswith("--") and tok != "--":
@@ -350,21 +401,70 @@ def _wrapper_targets(wrapper: str, args: List[str], budget: List[int]):
                 i += 1
             else:
                 break
+        if wrapper == "chroot" and i < len(args):
+            # chroot newroot [command ...]; skip the new root.
+            i += 1
         candidates.append(args[i:])
     return candidates, extras, capped
 
 
 def _is_bare_shell(args: List[str]) -> bool:
-    """True when a shell reads its script from stdin (no ``-c``, no script file)."""
-    for tok in args:
+    """True when a shell reads its script from stdin (no ``-c``, no script file).
+
+    Value-taking flags (``-o pipefail``, ``-euo pipefail``, ``--rcfile``) are
+    skipped the same way as in ``_check_shell``. ``-s`` means stdin even when
+    positional words follow (``bash -s -- a b``). A cluster that cannot be
+    classified fails closed (treated as bare) so the piped text is scanned.
+    """
+    i = 0
+    n = len(args)
+    saw_s = False
+    while i < n:
+        tok = args[i]
         if tok == "--":
-            continue
-        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return saw_s or i + 1 >= n
+        if _is_c_flag(tok):
             return False
-        if tok.startswith("-"):
+        if _shell_value_opt(tok):
+            j, ok = _take_values(args, i + 1, 1)
+            i = j if ok else i + 1
+            if not ok:
+                return True
             continue
-        return False
+        kind = _short_cluster_kind(tok)
+        if kind == "unknown":
+            return True
+        if isinstance(kind, tuple) and kind[0] == "values":
+            j, ok = _take_values(args, i + 1, kind[1])
+            i = j if ok else i + 1
+            if not ok:
+                return True
+            continue
+        if _is_option_token(tok):
+            if tok.startswith("-") and not tok.startswith("--") and "s" in tok[1:]:
+                saw_s = True
+            i += 1
+            continue
+        return saw_s
     return True
+
+
+def _stage_is_bare_shell(toks: List[str], depth: int, budget: List[int]) -> bool:
+    """True when this pipeline stage is a shell (possibly behind wrappers) reading stdin."""
+    if not toks or depth > _MAX_DEPTH:
+        return bool(toks)
+    program = _program_name(toks[0])
+    if program in _SHELLS:
+        return _is_bare_shell(toks[1:])
+    if program not in _WRAPPERS:
+        return False
+    candidates, _extras, capped = _wrapper_targets(program, toks[1:], budget)
+    if capped:
+        return True
+    for cand in candidates:
+        if _stage_is_bare_shell(cand, depth + 1, budget):
+            return True
+    return False
 
 
 def _echo_script_args(program: str, args: List[str]) -> List[str]:
@@ -393,7 +493,7 @@ def _check_pipe_to_shell(
         ):
             i += 1
         toks = toks[i:]
-        if toks and _program_name(toks[0]) in _SHELLS and _is_bare_shell(toks[1:]):
+        if toks and _stage_is_bare_shell(toks, depth, budget):
             shell_at = idx
             break
     if shell_at is None or shell_at == 0:
@@ -632,6 +732,10 @@ def _check_tokens(
 
     if program in _WRAPPERS:
         candidates, extras, capped = _wrapper_targets(program, args, budget)
+        if program == "sudo" and _sudo_runs_shell(args):
+            for cand in candidates:
+                if cand:
+                    extras.append(" ".join(cand))
         for extra in extras:
             hit = network_text_match(extra, depth + 1, budget)
             if hit:
@@ -656,14 +760,17 @@ def _check_tokens(
     base = re.sub(r"[0-9.]+$", "", program) if program.startswith("pip") else program
     if base in _NETWORK_SUBCOMMANDS:
         sub = _subcommand(base, args)
-        if sub not in _NETWORK_SUBCOMMANDS[base]:
-            return None
-        nested = _NESTED.get((base, sub))
-        if nested is not None:
-            rest = args[args.index(sub) + 1 :] if sub in args else []
-            inner = _subcommand(base, rest)
-            return f"{base} {sub} {inner}" if inner in nested else None
-        return f"{base} {sub}"
+        if sub in _NETWORK_SUBCOMMANDS[base]:
+            nested = _NESTED.get((base, sub))
+            if nested is not None:
+                rest = args[args.index(sub) + 1 :] if sub in args else []
+                inner = _subcommand(base, rest)
+                return f"{base} {sub} {inner}" if inner in nested else None
+            return f"{base} {sub}"
+        # bun -e (and similar) is an interpreter, not a package-manager subcommand.
+
+    if program in {"awk", "gawk", "mawk", "nawk"}:
+        return _check_awk(args)
 
     if _INTERPRETER.match(program):
         return _check_interpreter(program, args, full)
@@ -674,14 +781,20 @@ _PERL_MODULE_FLAG = re.compile(r"^-[Mm](.+)$")
 _RUBY_REQUIRE_FLAG = re.compile(r"^-r(.+)$")
 
 
-_RUBY_PHP_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bexec\b|\bshell_exec\b|\bpassthru\b)")
-_LUA_SPAWN = re.compile(r"(?i)os\.execute")
+_RUBY_PHP_SPAWN = re.compile(
+    r"(?i)(?:\bsystem\b|\bexec\b|\bshell_exec\b|\bpassthru\b|"
+    r"\bpopen\b|\bproc_open\b|\bspawn\b|\bIO\.popen\b|\bOpen3\b|%x[({[])"
+)
+_LUA_SPAWN = re.compile(r"(?i)(?:os\.execute|io\.popen)")
+_AWK_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bpopen\b)")
 
 
 def _code_looks_like_network(code: str, program: str = "") -> bool:
     if _NETWORK_CODE.search(code) or _ASYNCIO_CONNECT.search(code):
         return True
     if _SPAWN_CALL.search(code) and _SPAWN_TOOL.search(code):
+        return True
+    if program.startswith(("python", "pypy")) and _PYTHON_SPAWN.search(code) and _SPAWN_TOOL.search(code):
         return True
     if not _SPAWN_TOOL.search(code):
         return False
@@ -734,7 +847,54 @@ def _first_python_command(args: List[str]):
     return None
 
 
+def _sudo_runs_shell(args: List[str]) -> bool:
+    """True when sudo will run a shell (``-s`` / ``-i`` / ``--shell`` / ``--login``)."""
+    for tok in args:
+        if tok in {"--shell", "--login"}:
+            return True
+        if tok.startswith("--"):
+            continue
+        if tok.startswith("-") and any(ch in "si" for ch in tok[1:]):
+            return True
+    return False
+
+
+def _check_awk(args: List[str]) -> Optional[str]:
+    """Scan an awk script for system/popen to a network tool."""
+    i = 0
+    n = len(args)
+    scripts: List[str] = []
+    while i < n:
+        tok = args[i]
+        if tok in {"-e", "-E", "--source", "--exec"} and i + 1 < n:
+            scripts.append(args[i + 1])
+            i += 2
+            continue
+        if tok.startswith("--source=") or tok.startswith("--exec="):
+            scripts.append(tok.split("=", 1)[1])
+            i += 1
+            continue
+        if tok in {"-f", "--file"}:
+            i += 2
+            continue
+        if tok.startswith("-") and tok not in ("-", "--"):
+            i += 1
+            continue
+        if tok == "--":
+            i += 1
+            if i < n:
+                scripts.append(args[i])
+            break
+        scripts.append(tok)
+        break
+    for script in scripts:
+        if _AWK_SPAWN.search(script) and _SPAWN_TOOL.search(script):
+            return "awk"
+    return None
+
+
 def _bundled_inline_code(tok: str, rest: List[str]) -> Optional[str]:
+
     """Return inline code after a clustered eval flag such as ``-le`` or ``-pe``.
 
     The first ``e`` or ``E`` in a short cluster starts the code: the rest of
