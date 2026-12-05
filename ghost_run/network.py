@@ -153,11 +153,11 @@ _SPAWN_TOOL = re.compile(
     r"(?i)\b(?:curl|wget|nc|ncat|netcat|socat|ssh|aria2c)\b"
 )
 _ASYNCIO_CONNECT = re.compile(r"(?i)asyncio\.open_connection")
-# perl -e: system/exec, qx//, backticks, and open-pipe (open … | or -|/|-).
-_PERL_SPAWN = re.compile(
-    r"(?ix)(?:\bsystem\s*\(|\bexec\s*\(|\bqx\b|`"
-    r"|\bopen\b[^;]{0,240}?(?:\|-|-\||(?<!\$)\|))"
-)
+# perl -e: system/exec (with or without parens), qx//, backticks.
+# open-pipe is a separate pair of searches (no distance window).
+_PERL_SPAWN = re.compile(r"(?i)(?:\bsystem\b|\bexec\b|\bqx\b|`)")
+_PERL_OPEN = re.compile(r"(?i)\bopen\b")
+_PERL_PIPE = re.compile(r"(?:\|-|-\||(?<!\$)\|)")
 _DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")
 _COMMAND_SUBST = re.compile(r"\$\(|`|[<>]\(")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -438,34 +438,103 @@ def _check_find_exec(
     return None
 
 
-def _shell_c_command(args: List[str]) -> Optional[str]:
-    """Return the ``-c`` command string, or None if this is not a ``-c`` invocation.
+# Shell flags that take a separate value (bash/sh/dash/zsh/ksh).
+# Attached long options (``--rcfile=PATH``) are one token and need no extra skip.
+_SHELL_VALUE_OPTS = frozenset({
+    "-o", "-O", "+o", "+O",
+    "--rcfile", "--init-file",
+})
 
-    Bash and sh allow other options (or ``--``) between a ``c``-cluster flag
-    and the command word, e.g. ``bash -c -x 'curl x'`` or ``sh -c -- 'wget x'``.
-    ``--`` means the next word is the command, even if it looks like an option.
+
+def _is_c_flag(tok: str) -> bool:
+    return bool(tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:])
+
+
+def _shell_value_opt(tok: str) -> bool:
+    """True when *tok* is a known value-taking flag whose value is the next token."""
+    if "=" in tok and tok.startswith("--"):
+        return False
+    return tok in _SHELL_VALUE_OPTS or tok.split("=", 1)[0] in _SHELL_VALUE_OPTS
+
+
+def _is_option_token(tok: str) -> bool:
+    return (tok.startswith("-") or tok.startswith("+")) and tok not in ("-", "+", "--")
+
+
+def _scan_shell_texts(texts: List[str], depth: int, budget: List[int]) -> Optional[str]:
+    for text in texts:
+        hit = network_text_match(text, depth + 1, budget)
+        if hit:
+            return hit
+    return None
+
+
+def _candidates_after_c(args: List[str]) -> List[str]:
+    """Command-word candidates after a ``-c`` flag, including option values.
+
+    After ``-c``, later options (or ``--``) may sit before the script. Value-taking
+    flags such as ``-o posix`` must not hide the real command: every remaining
+    non-option token and every option value is scanned.
     """
+    candidates: List[str] = []
     i = 0
     n = len(args)
     while i < n:
         tok = args[i]
         if tok == "--":
-            return None
-        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
-            j = i + 1
-            while j < n:
-                nxt = args[j]
-                if nxt == "--":
-                    return args[j + 1] if j + 1 < n else None
-                if nxt.startswith("-") and nxt != "-":
-                    j += 1
-                    continue
-                return nxt
-            return None
-        if tok.startswith("-"):
+            candidates.extend(args[i + 1 :])
+            break
+        if _shell_value_opt(tok):
+            if i + 1 < n:
+                candidates.append(args[i + 1])
+            i += 2
+            continue
+        if _is_option_token(tok):
             i += 1
             continue
+        candidates.append(tok)
+        i += 1
+    return candidates
+
+
+def _check_shell(args: List[str], depth: int, budget: List[int]) -> Optional[str]:
+    """Inspect a shell invocation for a ``-c`` command, failing closed when unsure.
+
+    Known value-taking flags (``-o``, ``-O``, ``+o``, ``+O``, ``--rcfile``,
+    ``--init-file``) consume their value and the walk continues looking for
+    ``-c``. An unknown long option, or any layout we cannot confidently parse,
+    fails closed: every remaining token is scanned as a possible command.
+    A script-file invocation with no ``-c`` and no ambiguity still returns None.
+    """
+    i = 0
+    n = len(args)
+    ambiguous = False
+    while i < n:
+        tok = args[i]
+        if tok == "--":
+            if ambiguous:
+                return _scan_shell_texts(args[i + 1 :], depth, budget)
+            return None
+        if _is_c_flag(tok):
+            return _scan_shell_texts(_candidates_after_c(args[i + 1 :]), depth, budget)
+        if _shell_value_opt(tok):
+            i += 2
+            continue
+        if tok.startswith("--") and "=" not in tok:
+            # Unknown long option may or may not take the next token. Fail closed.
+            ambiguous = True
+            i += 1
+            continue
+        if _is_option_token(tok):
+            i += 1
+            continue
+        # A non-option here is a script path, not ``-c``, unless we already
+        # hit an ambiguous option and must scan the rest.
+        if ambiguous:
+            return _scan_shell_texts(args[i:], depth, budget)
         return None
+    if ambiguous:
+        return _scan_shell_texts(args, depth, budget)
     return None
 
 
@@ -511,10 +580,7 @@ def _check_tokens(
         return network_text_match(" ".join(args), depth + 1, budget)
 
     if program in _SHELLS:
-        command = _shell_c_command(args)
-        if command is not None:
-            return network_text_match(command, depth + 1, budget)
-        return None
+        return _check_shell(args, depth, budget)
 
     if program == "find":
         return _check_find_exec(args, full, depth, budget)
@@ -545,8 +611,11 @@ def _code_looks_like_network(code: str, program: str = "") -> bool:
         return True
     if _SPAWN_CALL.search(code) and _SPAWN_TOOL.search(code):
         return True
-    if program.startswith("perl") and _PERL_SPAWN.search(code) and _SPAWN_TOOL.search(code):
-        return True
+    if program.startswith("perl") and _SPAWN_TOOL.search(code):
+        if _PERL_SPAWN.search(code):
+            return True
+        if _PERL_OPEN.search(code) and _PERL_PIPE.search(code):
+            return True
     return False
 
 

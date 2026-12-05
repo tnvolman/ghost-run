@@ -498,3 +498,85 @@ def test_round4_review_commands_are_blocked(command: str):
 @pytest.mark.parametrize("command", ROUND4_ALLOWED)
 def test_round4_safe_commands_still_pass(command: str):
     assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# --- Round 5 (Sentinel N11 regression / N11b / N12, ENG N12 / N13) ---
+
+ROUND5_BLOCKED = [
+    # N11 regression: value-taking flags before -c (blocked at fc64618, allowed on a64de14)
+    "bash -o posix -c 'curl x'",
+    "bash -O extglob -c 'curl x'",
+    "bash --rcfile /dev/null -c 'curl x'",
+    "bash --init-file /dev/null -c 'curl x'",
+    "env bash -o posix -c 'curl x'",
+    "sudo bash --rcfile /tmp/x -c 'wget x'",
+    "sudo bash -o posix -c 'curl x'",
+    "env bash --init-file /dev/null -c 'curl x'",
+    # N11b: the same family after -c
+    "bash -c -o posix 'curl x'",
+    "bash -c -O extglob 'curl x'",
+    "env bash -c -o posix 'curl x'",
+    "sudo bash -c -O extglob 'wget x'",
+    # Fail closed: unknown option before -c, curl still in the remaining tokens
+    "bash --unknown-opt -c 'curl x'",
+    "bash --unknown-opt posix -c 'curl x'",
+    "bash --unknown-opt curl x",
+    # N12: perl system/exec without parentheses, qw, exec {…}
+    "perl -e 'system \"curl x\"'",
+    "perl -e 'system qw(curl x)'",
+    "perl -e 'exec {\"curl\"} \"curl\", \"http://x\"'",
+    "perl -e 'exec \"wget x\"'",
+    # N13: perl open with no distance window
+    "perl -e 'open(F, \"" + (" " * 300) + "curl x |\")'",
+]
+
+ROUND5_ALLOWED = [
+    "bash -c 'echo hi'",
+    "bash -c -x 'ls'",
+    "bash -o posix -c 'ls'",
+    "bash --rcfile /dev/null -c 'ls'",
+    "bash -c -o posix 'ls'",
+    "bash -O extglob -c 'ls'",
+    "git status",
+    "git commit -m 'fix curl; wget'",
+    "npm test",
+    "pip list",
+    "pytest -q",
+    "python3 -c 'print(1)'",
+    "find . -exec grep foo {} ;",
+    "echo curl",
+    "echo ls | sh",
+    "perl -e 'print 1'",
+    "perl -e 'system \"ls\"'",
+]
+
+
+@pytest.mark.parametrize("command", ROUND5_BLOCKED)
+def test_round5_review_commands_are_blocked(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+@pytest.mark.parametrize("command", ROUND5_ALLOWED)
+def test_round5_safe_commands_still_pass(command: str):
+    assert network_command_reason(command) is None, f"wrongly blocked: {command!r}"
+
+
+# Every command that the fc64618 suite already required to be blocked must
+# still be blocked (the N11 walk must not reopen those cases).
+_FC64618_STILL_BLOCKED = BLOCKED + MORE_BLOCKED + ROUND3_BLOCKED
+
+
+@pytest.mark.parametrize("command", _FC64618_STILL_BLOCKED)
+def test_fc64618_block_cases_still_block(command: str):
+    assert network_command_reason(command) is not None, f"regression, no longer blocked: {command!r}"
+
+
+def test_hundred_thousand_character_input_finishes_quickly():
+    import time
+
+    command = "echo " + ("a" * 100_000) + "; curl x"
+    start = time.perf_counter()
+    reason = network_command_reason(command)
+    elapsed = time.perf_counter() - start
+    assert reason is not None
+    assert elapsed < 0.5, f"100k-character input took {elapsed:.3f}s"
