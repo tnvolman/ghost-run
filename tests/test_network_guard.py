@@ -1343,6 +1343,7 @@ ROUND9_ALLOWED = [
     "taskset -p 1234",
     "echo 'curl x' | runuser -u root cat",
     "awk 'BEGIN{print \"date\" | \"sh\"}'",
+    "awk -v c=curl 'BEGIN{print 1 | \"sh\"}'",
     "awk 'BEGIN{if (c == \"curl\") print 1 | c}'",
     "awk 'BEGIN{if (c >= \"curl\") print 1 | c}'",
     "awk 'BEGIN{if (c <= \"curl\") print 1 | c}'",
