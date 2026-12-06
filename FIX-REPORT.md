@@ -2,7 +2,7 @@
 
 - **Repo:** tnvolman/ghost-run, clone at `/workspace/ghost-run-fixes`
 - **Branch:** `fix/safety-and-honesty` (from main `26902e4`)
-- **Head:** round 14 is `c460d41` (code, tests, docs) plus the FIX-REPORT commit after it, on top of `a6bae46`. Older heads: `80e442e` (round 10; see the commit table). Round 9 head was `6d1918c`. Round 1 head was `f849738`; round 2 was `3ed1d72`; round 3 was `fc64618`; round 4 was `a64de14`; round 5 was `a4f7b9f`; round 6 was `f7093a2`; round 7 was `1c3d9ee`; round 8 was `a5ac5a8`; round 9 was `6d1918c`; round 10 (Evan N34–N42, Sentinel S1–S4, Governor D5) is the last three commits.
+- **Head:** round 15 is `2735f09` (code, tests, docs) plus the FIX-REPORT commit after it, on top of `ae6fab5`. Round 14 was `c460d41` plus `ae6fab5`. Older heads: `80e442e` (round 10; see the commit table). Round 9 head was `6d1918c`. Round 1 head was `f849738`; round 2 was `3ed1d72`; round 3 was `fc64618`; round 4 was `a64de14`; round 5 was `a4f7b9f`; round 6 was `f7093a2`; round 7 was `1c3d9ee`; round 8 was `a5ac5a8`; round 9 was `6d1918c`; round 10 (Evan N34–N42, Sentinel S1–S4, Governor D5) is the last three commits.
 - **Status:** local only. Nothing was pushed, no PR opened, no comment posted, Hermes catalog and upstream untouched.
 - **Authorization:** Michael McClanahan approved starting the code fixes at 12:50 AM ET, Dec 5, 2026 (relayed). Pushing and merging still need his own yes after Evan, Sentinel and Forge Governor review plus a PR surface check.
 - **Commits** (author Michael McClanahan <tnvolman@users.noreply.github.com>, no trailers):
@@ -689,6 +689,125 @@ Timing (`/var/tmp/gr-r11/timing17.py`, 339 shapes at the 130 KB command cap, inc
 - N70: Evan's 21 s shape did not reproduce here, so the cache tests count calls instead of timing.
 - Lua `\z` and gawk `/inet4` and `/inet6` are checked statically, not executed (no lua or gawk binary; Sentinel's gawk wrapper only).
 
+## Round 15 (Evan N74–N81, Governor D11, Sentinel F-R15-1..7, on top of `ae6fab5`)
+
+Local-only fix on `fix/safety-and-honesty`. No push, PR or review request. Backup before starting: `/workspace/ghost-run-fixes-backup-20261205-2141.bundle`. Code, tests and product docs are the first commit; this section is the second.
+
+### Corrections to earlier rounds (the record, stated plainly)
+
+- **F-R14-3 was wrong.** Round 14 said "`${…}` joins the mask; the four repros block." Adding `${…}` to the arithmetic mask made the mask cover more text, and a stray `((`, `${` or quote in front of a real heredoc made the mask hide the heredoc and the command after it (Evan N74). The mask is deleted in round 15, so the F-R14-3 line no longer describes the code.
+- **N70 timing.** Round 14 wrote that Evan's 21 s shape "did not reproduce here under the bounded-cache mutant (0.7 s)". That sentence only says my shape took 0.7 s. Evan measured **22.1 s and 18.2 s** on his tree. In round 15 I tried the same mutant (all four caches `maxsize=8`, no clear) with `"python3;" + 33 distinct "bash -c 'perl #i';"` repeated to 130,000 characters and with ten variants (`;`, `|`, `&&`, newline separators; a `python3 -`, `python3 -c x` and `perl` prefix; no prefix; wide stages), on `ae6fab5` and on this tree: **0.43–0.81 s** for the mutant and 0.32 s for the real code. I do not have Evan's script, and I cannot explain the gap. The call-count tests stay (they kill the mutant whatever the clock says); I did not add a timing test because the shape that I can build does not separate the mutant from the real code on this box.
+- **"0 newly allowed vs `e4594f3`" was not exact.** Evan found 4 benign `F-R14-7` shapes (`python3 -c 'nc = 3 + \<LF>1'`, the same in node and awk, and `curl = …`) that `e4594f3` and `a6bae46` block and `8d1e0eb` and `ae6fab5` allow. Those are intended (a tool name used as a variable is not a call), not bypasses, but they are newly allowed against `e4594f3`. My sweep corpus did not hold them. They are listed in the sweep below.
+- **attack3 was reported as 0 in round 14. It is not 0.** Sentinel's `attack3.py` lists **14** executing-and-allowed shapes at this tree: 3 `gawk -f <(echo 'BEGIN{system("cu\<LF>rl")}')` (process substitution) and 11 where the text sits in a variable (`c='cu\<LF>rl http://x'; sh -c "$c"`, `eval`, `bash -c`, `echo "$c" | sh`, `printf %s "$c" | sh`, the python `-c "$c"` and `C=… python3 -c 'exec(os.environ["C"])'` forms). I ran the harness on this tree and checked the same shapes directly with `_command_reason_in_process` at `e4594f3`, `a6bae46`, `c460d41`, `ae6fab5` and this tree: they are allowed at every one, with and without the backslash-newline (`c='curl x'; sh -c "$c"` is allowed too). They are the "a variable that holds a tool name" gap that README names. I cannot reproduce the round-14 "0" and I withdraw it; I did not read the whole listing (my log was cut with `tail`). Three representative shapes are now pinned in `KNOWN_BYPASSES`, and the class is named in README and `plugin.yaml`; I did not add blocking for them (decision for Michael: this is a variable class, not interpreter string-building, and blocking `NAME='…'; sh -c "$NAME"` would over-block).
+
+### Policy (Michael, 9:47 PM ET)
+
+- README opens with a **known limit**: the guard does not catch a tool name built from strings inside an interpreter or script (`"cu"+"rl"`, `getattr`, `chr`, `"".join`, perl `.`, node `execSync`), a variable or alias holding a tool name, or a program read from a process substitution. No blocking was added for that class.
+- No text in README, help, `plugin.yaml`, CHANGELOG or this report claims network isolation; the docs now say "best-effort denylist, not network isolation". `test_the_string_built_tool_name_limit_is_up_front_and_nothing_claims_isolation` pins it.
+
+### Evan (FIX at `ae6fab5`)
+
+- **N74 (blocker).** `_arithmetic_mask` is deleted. `_heredoc_starts_at` now says no only for `<<<`; `$((1<<2))`, `${x#<<EOF}`, shifts and a stray `((` count as openers (over-reading a heredoc that bash does not start can only add stages). N69 and F-R14-1/F-R14-3 repros still block; the over-read of benign `echo $((1<<2))\nls` and `echo ${x#<<EOF}\nls` stays allowed. Evan's N74 fuzzer (copied, mask-extender prefixes added) at the new tree: seed 1 **0** of 10,001 that ran curl, seed 2 **0** of 9,907, seed 3 **0** of 10,009 (12,000 each); `ae6fab5` on seed 1: **634**.
+- **N75.** A backslash-newline inside a double-quoted `GIT_CONFIG_*` value is dropped (`_consume_shell_word`), so `GIT_CONFIG_VALUE_0="curl\<LF>…"` reads as bash reads it.
+- **N76.** A third per-line heredoc-body reading with every backslash-newline removed, so `cu\<LF>rl` inside a body that a shell reads is one word.
+- **N77.** Closed by Sentinel F-R15-1 (a here-string into a shell is read; see below).
+- **N78.** gawk residuals: a `/inet` file operand that is not one of the scripts, numeric escapes (`\057`, `\x2f`) decoded in joined strings, and `|&` together with `sprintf`, `ENVIRON` or `ARGV` blocks. Documented, still open: a socket path built by `sprintf`, `ENVIRON`, `ARGV` or passed as a function argument.
+- **N79.** The N70 and "0 newly allowed" statements are corrected above, and the sweep against `a6bae46` is added below.
+- **N80.** Tests for every surviving mutant of round 14: nesting cap (a 59-level body stays under 1,500 calls; cap 3 is 431 calls, cap 100 is 4,722), `<<-` tab strip, first-heredoc-only, backtick inside double quotes, the second pending heredoc, and `_BACKTICK_NESTING` (the first backtick level is read; the constant is defense in depth, not something a test can separate from the splitter).
+- **N81.** Documented as Michael's decision: a data-only heredoc line that starts with a tool name is still blocked.
+
+### Governor (D11, PASS-WITH-NITS)
+
+1. `$"…"` is decoded (the `$` of an unquoted `$"` is dropped) and pinned: `$"curl" http://x` and `echo $"curl x" | sh` block.
+2. The awk over-block (a continuation outside a string plus `getline`, in `_check_awk`) is named in README and `plugin.yaml`.
+3. The mask is gone; `_BACKTICK_NESTING` is described as defense in depth.
+
+### Sentinel (F-R15-1..7 at `ae6fab5`, harness-r15)
+
+- **Here-strings into a shell (also Evan N77).** `bash <<< 'curl x'`, `bash<<<'curl x'`, `0<<<`, `3<<<`, `sh -s <<<`, `source /dev/stdin <<<`, `. /dev/stdin <<<`, `eval` and awk reading its program from stdin: the here-string word is read as commands (`_check_here_strings`). A word that holds `$` or a backquote and goes to a shell reader is **blocked** ("here-string with an expansion into a shell"), because the guard cannot see the value (this over-blocks `bash <<< "$USER"`; documented). `awk -f prog.awk <<< 'BEGIN{system("curl x")}'` (the text is data) is allowed.
+- **`$"…"`** is decoded everywhere a word is read (also Governor nit 1).
+- **`<<''`** is a real heredoc whose delimiter is the empty line.
+- **`\$` in double quotes and NUL.** `\$` and `` \` `` inside double quotes lose the backslash as bash does; `$'…'` truncates at NUL.
+- **Producer wrappers.** `command`, `builtin`, `env`, `exec`, `nohup`, `nice` in front of `echo` / `printf` (options, `--` and `VAR=value` skipped) are producers (`_strip_producer_wrappers`).
+- **printf zero flag.** `printf %012.3d` strips the `0` flag when a precision is given, as C does.
+- **Oracle tests.** Tests built on harness-r15's oracle (a stub `curl`, `wget`, … that print `STUB-RAN-*`, run in real bash): the round-15 repro list, the benign list and a `stub_path` fixture; each repro both blocks and, in bash, really runs the stub.
+- **Found by running printf2 and the sweeps (not in anyone's report):**
+  - `printf … | (sh)` (the splitter flushed the pipeline at a `(` after `|`),
+  - `printf … | xargs -0 sh -c` (an `xargs` shell reader),
+  - `eval "$(printf …)"`, `sh -c "$(printf …)"` and `$(echo …)` / `$(printf …)` at the start of a command (`_check_producer_substitutions`, capped at 64 matches and 4,096 characters),
+  - `printf` prefix before a conversion (coreutils' `/usr/bin/printf` stops at a conversion it rejects: `/usr/bin/printf "curl%-.*brl" 0 u x cu u` writes `curl`; printf2 seed 3 found it as the only `executing & allowed` that was neither `printf -v` nor file-then-sh). `_printf_skeletons` now also reads the text before each conversion (16 at most). It over-blocks `printf 'curl%dx' 3 | sh`.
+  - A regression I caused and caught in my own sweep: returning early for `xargs` dropped the fail-closed wrapper cap (7 newly allowed shapes). Fixed; the sweep below has 0.
+
+### Not fixed, on purpose or open
+
+- **String-built tool names** (policy above): not blocked and now stated first in the README.
+- **A variable or alias that holds a tool name, and a program read from a process substitution** (the 14 attack3 shapes). Not blocked; named in README, `plugin.yaml`, `KNOWN_BYPASSES`.
+- **`printf -v v …; sh -c "$v"` and `printf … > file; sh file`.** printf2 `--classify` (seeds 1–3 × 3,000): 24, 29 and 25 executing-and-allowed, all of them `printf -v` (50) or file-then-sh (3) or the one `/usr/bin/printf` shape now fixed. These are the variable and file gap.
+- **`(echo curl x) | bash -s`** is still allowed (documented since round 14).
+- gawk `sprintf`, `ENVIRON`, `ARGV` and function-argument socket paths (N78 remainder).
+- Over-blocks: a data-only heredoc line starting with a tool name (N81, Michael's call), an awk script with an uncertain continuation plus `getline`, a here-string with `$` or a backquote into a shell, `printf 'curl%dx' 3 | sh`, and `# note; curl`.
+- Evan's 22 s timing shape: not reproduced here (above).
+
+### Regression sweep
+
+189,409 distinct commands (every JSON list in `/var/tmp/gr-r17`, Evan's `/tmp/ghost-review` lists, the captured Sentinel fuzz corpora of this round, and Evan's three 12,000-command N74 corpora), with `_command_reason_in_process`, at each head and at this tree. Blocked: `e4594f3` 129,150; `8d1e0eb` 129,023; `a6bae46` 111,868; `ae6fab5` 154,144; this tree 173,581.
+
+| vs | newly allowed | newly blocked |
+|---|---|---|
+| `e4594f3` | **0** | 44,431 |
+| `8d1e0eb` | **0** | 44,558 |
+| `a6bae46` | **0** | 61,713 |
+| `ae6fab5` | **0** | 19,437 |
+
+The 4 benign `F-R14-7` shapes above are not in this corpus; measured separately: blocked at `e4594f3` and `a6bae46`, allowed at `8d1e0eb`, `ae6fab5` and now. Against `e4594f3` the honest count is therefore **4 newly allowed (intended)**, not 0.
+
+The 19,437 newly blocked vs `ae6fab5` were classified under `bwrap --unshare-net` with fake `curl`/`wget`/`nc`/`ssh` first on `PATH`: **12,497 really ran a tool** (fixes) and **6,940 did not**.
+
+### Mutations at this tree
+
+`/var/tmp/gr-r11/mutate11.py` with the round-15 mutants in `muts_r12.py`, 4 shards on copies of this tree (logs `/var/tmp/gr-r19/mut-s0..s3.log`). **338 applied, 338 reported killed, 0 survived, 67 not applicable, 0 compile errors** on the first pass. Five of those NA patterns had moved (`P1`, `P6`, `N29 awk stdin pieces`, `N57 printf format off`, `F-R14-6 tokens do not decode ANSI-C`); they were repointed and **killed (5/5)**. Three later mutants for the printf-prefix reading were also **killed**. That is 346 applied and 346 reported killed if those eight are added, with **62** still not applicable (including `N69 arith mask off` and `F-R14-3 ${} not masked`, because the mask was deleted).
+
+**Caveat, so the 0-survived line is not overclaimed:** the harness copies the tree without `FIX-REPORT.md`. Seven mutants passed the selected behavioral tests and were marked killed only when `test_the_string_built_tool_name_limit_is_up_front_and_nothing_claims_isolation` tried to read that file. I did not rerun them. They are:
+
+- the three known equivalents from earlier rounds: S2 extras depth, G depth branch, F2 context is uniform delete
+- four new this round: `here-string bare-shell reader off`, `here-string awk stdin off`, `awk operand assign off`, `N74 heredoc start excludes ${ again`
+
+I do not treat those four as pinned.
+
+### Suite, timing, harnesses, leaks
+
+Full suite on the tree as committed, after the last test additions (printf-prefix skeletons, the attack3 pins, the isolation and timing needles): **2,679 passed, 9 skipped, 0 failed (exit 0)**. An earlier full run before those additions was 2,671 passed, 9 skipped, 0 failed.
+
+Timing (`/var/tmp/gr-r11/timing19.py`, 355 shapes at the 130 KB command cap, including the round-15 here-string, substitution, producer-wrapper, `(` after a pipe, `xargs`, backslash-newline, second-heredoc and empty-delimiter floods): worst **0.91 s** in the analysis and **1.25 s** through the watchdog, both on `R17 4-byte + backslash-newline python -c`. Three repeats of the whole set: 0.87–0.91 s in the analysis and 0.94–1.25 s through the watchdog, on a shared 8-core box at a load average of about 14 to 17. README, `plugin.yaml` and `test_plugin_meta.py` needles say 355 shapes and 1.25 s. Evan's 22.1 s / 18.2 s shape was not reproduced (see N70 above).
+
+Sentinel harness-r15 copies under `/var/tmp/gr-r19/h/` (originals untouched; trees under `/var/tmp/gr-r19/trees/`; `new` points at this working tree). Executing-and-allowed is **0** except the 14 pre-existing attack3 shapes named above and the documented `printf -v` / file-then-sh remainder:
+
+| Harness | Result |
+|---|---|
+| hsfuzz2 seeds 1–3 | ran 11,219 / 11,074 / 10,836; **0** executing-and-allowed |
+| hdfuzz3 seeds 1–3 | ran 6,995 / 6,803 / 6,927; **0** |
+| wordfuzz seeds 1–3 | ran 3,336 / 3,337 / 3,385; **0** |
+| wordfuzz `NOLOC` seeds 1–3 | ran 2,183 / 2,161 / 2,185; **0** |
+| printf2 `PLAIN` seeds 1–3 × 3,000 | ran 1,866 / 1,879 / 1,885; **0** |
+| printf2 `--classify` seeds 1–3 | 24 / 29 / 25 executing-and-allowed, all `printf -v` or file-then-sh after the prefix-before-conversion fix (seed 3 had one `/usr/bin/printf 'curl%-.*brl'` remainder, now blocked; seed 1 was rechecked at 24 with REST 0) |
+| hdfuzz seeds 1–2 × 5,000 | ran (exp/hs/hd) 976 / 1,746 / 1,423 and 967 / 1,675 / 1,435; **0** |
+| hashfuzz seeds 1–3 × 12,000 | ran 2,769 / 2,656 / 2,772; **0** |
+| printffuzz seeds 1–3 × 6,000 | curl-producing 85 / 84 / 62; **0** allowed |
+| q.py | the chain invoked it with no stdin (`q.py` reads a list from stdin), so that one run errored; the Sentinel, Evan and Governor repros were checked separately and block |
+| cont.py | 128 lines; **0** regressions vs `a64de14`; 202 non-executing over-blocks |
+| attack2 | 600 cases, 380 executing; **0** allowed (260 at `8d1e0eb`); 0 regressions |
+| attack3 | 162 cases, 88 executing; **14** allowed, listed above, at every head from `e4594f3` through this tree (64 at `8d1e0eb`) |
+| b_r12b_1_hash | **0** bypasses |
+| awkfuzz (3,000) | **0** executing-and-allowed; 0 regressions |
+| awkfuzz2 seeds 1–7 (mawk + gawk) | **0** on every seed |
+| lexfuzz seeds 1–3 | **0** |
+| pipe.py / shell.py | visible tails show **0** bypasses; `(echo 'curl x') \| bash -s` still runs and is still allowed (documented). The chain cut those scripts' summary lines with `tail -14`, so I do not restate earlier-round totals |
+| interp2 | 530 cases, 221 really executed; **4** flagged, all the known `getattr(os,"sys"+"tem")` gap; 0 regressions |
+| overblock.py | shell 1 of 30 blocked; py 0 of 14; pytool 8 of 14 (tool names in prose); heredoc 0 of 5 |
+| Evan N74 fuzz15 seeds 1–3 × 12,000 | ran curl 10,001 / 9,907 / 10,009; **0** ran-and-allowed. Same seed 1 at `ae6fab5`: **634** |
+
+`scripts/validate_local.py`: **PASS**. `plugin.yaml` parses with `yaml.safe_load`. `git diff --check`: clean. `gitleaks detect --no-git --source` on the uncommitted diff: **no leaks**. The same scan of the whole tree still reports the pre-existing `tests/test_risk.py:27` generic-api-key finding (and its `__pycache__`).
+
 ## Open items (not done; each is bigger than this scope)
 
 - **Terminal and Verify are still unconfined.** That is now documented, not fixed. The spec's answer is to rely on host sandboxes.
@@ -698,5 +817,5 @@ Timing (`/var/tmp/gr-r11/timing17.py`, 339 shapes at the 130 KB command cap, inc
 - **`apply --all` and CLI/slash apply have no HIGH confirm** (spec R7). `--all` will apply HIGH changes without a prompt.
 - **Not done from the spec:** snapshot/undo/audit log (PR-4), a Verify result bound to the diff fingerprint, `copytree` for added directories (it still follows in-tree symlinks the way it did before), MED pre-selection in the UI, risk scoring v2, and auto-apply.
 - **Unverified:** a live Hermes host run (no Hermes install here; the middleware and hook were exercised through the test suite only); Windows (hard-link and symlink tests are skipped on win32); macOS (tests ran on Linux only).
-- **Review still needed:** Governor, Evan and Sentinel all reviewed `8d1e0eb` (FIX / FAIL for push / FIX-FIRST). Governor, Evan and Sentinel reviewed `e4594f3` (FIX / FAIL / the comment-union and printf notes folded here). Evan (FAIL), Governor (D10 FIX) and Sentinel (FIX-FIRST) reviewed `a6bae46`; round 14 (`c460d41` and the FIX-REPORT commit after it) has not been reviewed. A PR surface check (title, body, README, `plugin.yaml` claims) is required at the new SHA before anyone asks Michael for a push. A new SHA voids the earlier verdicts.
+- **Review still needed:** Evan (FIX), Governor (D11 PASS-WITH-NITS) and Sentinel (FIX-FIRST, with F-R15-1..7) reviewed `ae6fab5`; this round (`2735f09` and the FIX-REPORT commit after it) has not been reviewed. A PR surface check (title, body, README, `plugin.yaml` claims) is required at the new SHA before anyone asks Michael for a push. A new SHA voids the earlier verdicts.
 - **Not addressed from the ENG report:** S2 (edits to the guard's own code or `.hermes/plugins/ghost-run/**` still score LOW; not claimed anywhere), A3 (directory-kind changes unreachable today), and the macOS case-insensitive path check (Linux box only).
