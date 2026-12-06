@@ -219,7 +219,7 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "-f FILE",
         "importlib.import_module",
         "131,072 characters",
-        "1.03 s through the watchdog",
+        "1.25 s through the watchdog",
         "array element",
         "ENVIRON",
         "ARGV",
@@ -237,7 +237,7 @@ def test_readme_and_plugin_yaml_state_the_same_cap_and_measured_worst_case():
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
     for text in (readme, plugin):
         assert "131,072 characters" in text and "blocked with a message instead of analyzed" in text
-        assert "1.03 s through the watchdog" in text and "339 shapes" in text
+        assert "1.25 s through the watchdog" in text and "355 shapes" in text
         assert "kills that process after 2 seconds" in text
         assert "0.3 seconds" not in text and "84 shapes" not in text
         assert "Every path is linear" not in text
@@ -275,3 +275,34 @@ def test_docs_describe_the_continuation_and_escape_scans_and_their_over_block():
     assert "$(echo x)#" in readme and "d = c" in readme
     assert "checked statically, not executed" in readme
     assert "checked statically, not executed" in plugin
+
+
+def test_the_string_built_tool_name_limit_is_up_front_and_nothing_claims_isolation():
+    """Round 15: state the string-building gap plainly; never claim network isolation."""
+    import re
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    report = (ROOT / "FIX-REPORT.md").read_text(encoding="utf-8")
+    top = "\n".join(readme.splitlines()[:12])
+    assert "Known limit: tool names built from strings" in top
+    for needle in ('"cu"+"rl"', "getattr", "chr(99)", "execSync", "join"):
+        assert needle in top, needle
+    assert "not network isolation" in plugin and "execSync" in plugin
+    for name, text in (("README", readme), ("plugin.yaml", plugin), ("CHANGELOG", changelog), ("FIX-REPORT", report)):
+        for match in re.finditer(r"(?i)network[ -]isolat\w*|isolat\w* the network", text):
+            before = text[max(0, match.start() - 60) : match.start()].lower()
+            assert any(w in before for w in ("not ", "no ", "nor ", "never", "n't", "without", "claim", "keep the")), (
+                name,
+                text[max(0, match.start() - 80) : match.end() + 30],
+            )
+
+
+def test_the_variable_and_process_substitution_limits_are_named():
+    """Round 15: attack3's executing-and-allowed shapes are documented, not hidden."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    for text in (readme, plugin):
+        assert "process substitution" in text
+        assert "holds a tool name" in text or "holding a tool name" in text

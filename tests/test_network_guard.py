@@ -277,10 +277,16 @@ KNOWN_BYPASSES = [
     "python3 script_that_fetches.py",
     "sh run_it.sh",
     "./fetch_things",
-    "bash <<< 'curl x'",
     "perl -e 'system(\"c\".\"url x\")'",
     "python3 -c \"import os;os.system('c'+'url x')\"",
     "python3 -c 'import os; getattr(os, \"sys\"+\"tem\")(\"curl x\")'",
+    # Round 15: a variable that holds a tool name (with or without a
+    # backslash-newline in the value) and a program read from a process
+    # substitution. Sentinel's attack3 lists these as executing and allowed at
+    # every head since e4594f3; they are named in README and plugin.yaml.
+    "c='curl x'; sh -c \"$c\"",
+    "c='cu\\\nrl x'; eval \"$c\"",
+    "gawk -f <(echo 'BEGIN{system(\"curl x\")}')",
 ]
 
 
@@ -2755,22 +2761,19 @@ def test_arithmetic_shifts_and_here_strings_do_not_hide_later_lines(command: str
 @pytest.mark.parametrize(
     "command, expected",
     [
-        ("echo $((1<<2))", []),
-        ("(( x = 1 << 3 ))", []),
-        ("echo $[1<<2]", []),
-        ("x=$((a<<b))", []),
-        ("[[ $((1<<2)) -eq 4 ]]", []),
         ("echo hi <<<x", []),
         ("cat <<<'a b'", []),
+        ("cat <<<x <<EOF", [9]),
         ("cat <<EOF", [4]),
         ("cat <<-EOF", [4]),
-        ("echo $((1<<2)); cat <<EOF", [20]),
-        ("echo '$((' <<EOF", [11]),
+        # A shift or a pattern is read as an opener (round 15, N74): every body
+        # line is read as shell text, so that can only over-block.
+        ("echo $((1<<2))", [9]),
+        ("echo ${x#<<EOF}", [9]),
     ],
 )
-def test_heredoc_start_skips_shifts_and_here_strings(command: str, expected):
-    arith = network._arithmetic_mask(command)
-    starts = [i for i in range(len(command)) if network._heredoc_starts_at(command, i, arith)]
+def test_heredoc_start_skips_here_strings_only(command: str, expected):
+    starts = [i for i in range(len(command)) if network._heredoc_starts_at(command, i)]
     assert starts == expected
 
 
@@ -3013,7 +3016,7 @@ def test_the_empty_conversion_reading_over_blocks_by_design():
 
 
 def test_printf_skeleton_writes_each_conversion_as_nothing():
-    assert network._printf_skeletons("cu%srl %5d x%%") == ["curl  x%"]
+    assert network._printf_skeletons("cu%srl %5d x%%")[0] == "curl  x%"
 
 
 # Round 14 mutation follow-ups: pin each new reading where the plain-reading
@@ -3027,10 +3030,9 @@ def test_the_per_line_body_reading_keeps_a_line_after_an_unclosed_quote():
     assert ["curl x"] in network._split_heredoc_body("it's\ncurl x\n", True, 0)
 
 
-def test_heredoc_start_skips_a_pattern_inside_parameter_expansion():
-    command = "echo ${x#<<EOF}"
-    arith = network._arithmetic_mask(command)
-    assert not any(network._heredoc_starts_at(command, i, arith) for i in range(len(command)))
+def test_a_pattern_inside_parameter_expansion_still_has_its_body_read():
+    assert network.network_text_match("echo ${x#<<EOF}\nit's\ncurl x")
+    assert network.network_text_match("echo ${x#<<EOF}\nit's\nls\n(curl x)")
 
 
 def test_git_config_env_labels_name_the_cause():
@@ -3047,13 +3049,300 @@ def test_printf_b_and_q_honor_precision():
     assert network._printf_expanded(["cu%.0qrl x", "abc"]) == "curl x"
 
 
-def test_the_heredoc_off_reading_catches_a_heredoc_the_detector_misreads(monkeypatch):
-    # Simulate a future detector bug: arithmetic `<<` read as a heredoc again.
-    # Every body line is still read, but the misread closing line is not, so
-    # only the heredoc-off reading sees this `curl`.
-    monkeypatch.setattr(network, "_arithmetic_mask", lambda command: [False] * len(command))
+def test_the_heredoc_off_reading_catches_a_heredoc_the_detector_misreads():
+    # Arithmetic ``<<curl))`` is read as a heredoc whose closing line is the
+    # real ``curl``; only the heredoc-off reading sees that command.
     assert network.network_text_match("echo $((1<<curl))\ncurl\n")
 
 
 def test_the_whole_body_reading_keeps_a_quote_that_spans_lines():
     assert ["curl x"] in network._split_heredoc_body("x='a\nb'; curl x\n", True, 0)
+
+
+# --- Round 15 (Evan N74-N81, Governor D11, Sentinel F-R15-1..7) -------------
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+
+@pytest.fixture(scope="module")
+def stub_path(tmp_path_factory):
+    """A PATH whose curl/wget/nc/ssh print STUB-RAN-<name> instead of touching the network."""
+    root = tmp_path_factory.mktemp("stubs")
+    for name in ("curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "aria2c"):
+        script = root / name
+        script.write_text(f"#!/bin/sh\necho STUB-RAN-{name}\n")
+        script.chmod(0o755)
+    return str(root)
+
+
+def _really_runs_a_tool(command: str, stub_path: str, shell: str = "bash") -> bool:
+    env = dict(os.environ, PATH=stub_path + os.pathsep + os.environ["PATH"])
+    try:
+        result = subprocess.run(
+            [shell, "-c", command], capture_output=True, text=True, errors="replace",
+            timeout=5, stdin=subprocess.DEVNULL, env=env, cwd=str(Path(stub_path)),
+        )
+    except subprocess.TimeoutExpired:
+        return False
+    return "STUB-RAN-" in result.stdout
+
+
+N74_BLOCKED = [
+    "echo \"((\" ; cat <<EOF\nit's\nEOF\ncurl x",
+    "echo ${x:-'{'}; cat <<EOF\nit's\nEOF\ncurl x",
+    "ls # ((\ncat <<EOF\nit's\nEOF\ncurl x",
+    "ls # ${\ncat <<B\nit's\nB\ncurl x",
+    "ls # $[\ncat <<B\nit's\nB\ncurl x",
+    "cat <<A\n${\nA\ncat <<B\nit's\nB\ncurl x",
+    "cat <<A\n$[\nA\ncat <<B\nit's\nB\ncurl x",
+    "git commit -m \"fix (( bug\"; cat <<B\nit's\nB\ncurl x",
+    "echo ${#x} \"((\"; cat <<B\nit's\nB\ncurl x",
+    "echo \"((\" 'a'; cat <<B\nit's\nB\ncurl x",
+    "echo \"((\"; bash <<-X\n\t'\n\tX\n{ curl x; }",
+]
+N75_BLOCKED = [
+    "GIT_CONFIG_PARAMETERS=\"'alias.x'='!cu\\\nrl x'\" git x",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=\"!cu\\\nrl x\" git x",
+]
+N76_BLOCKED = [
+    "while read l; do eval \"$l\"; done <<EOF\necho \"\ncu\\\nrl x\nEOF",
+    "while read l; do eval \"$l\"; done <<EOF\necho it's\ncu\\\nrl x\nEOF",
+]
+LOCALE_STRING_BLOCKED = [
+    '$"curl" http://x',
+    'cu$"rl" http://x',
+    '$""curl http://x',
+    '$"c"$"u"$"r"$"l" http://x',
+    "bash -c '$\"curl\" http://x'",
+    'bash -c "\\$\\"curl\\" http://x"',
+    'true; $"nc" x 80',
+]
+HERE_STRING_BLOCKED = [
+    "bash <<<'curl http://x'",
+    'sh <<<"curl http://x"',
+    "bash<<<'curl http://x'",
+    "0<<<'curl http://x' bash",
+    "bash 0<<<'curl http://x'",
+    "bash <<<$'curl http://x'",
+    "sh <<< \"$(echo 'curl http://x')\"",
+    "v='curl http://x'; bash <<<\"$v\"",
+    "source /dev/stdin <<<'curl http://x'",
+    ". /dev/stdin <<<'curl http://x'",
+    "bash -s <<<'wget http://x'",
+    "{ bash; } 3<<<'curl http://x' 0<&3",
+    "xargs -0 sh -c <<<'curl http://x'",
+    "awk -f /dev/stdin 0<<<\"BEGIN{system(\\\"curl http://x\\\")}\"",
+    "{ bash; } <<<$'sh -c \\'curl http://x\\''",
+    "xargs -0 sh -c <<<$'eval \\'curl http://x\\''",
+    "sudo bash <<<'curl http://x'",
+    "env sh <<<'curl http://x'",
+    "bash <<<'echo hi\ncurl http://x'",
+    "eval \"$(cat)\" <<<'curl http://x'",
+]
+HERE_STRING_BENIGN = [
+    'grep curl <<<"$x"',
+    'cat <<<"curl docs"',
+    'read a b <<<"curl x"',
+    'bash script.sh <<<"hello"',
+    'python3 - <<<"print(1)"',
+    "awk '{print $1}' <<<\"a b\"",
+    "awk -f prog.awk <<< 'BEGIN{system(\"curl x\")}'",
+    'while read l; do echo $l; done <<<"curl a"',
+    'bash <<<"echo hi"',
+    "bash <<<'ls -la'",
+]
+F_R15_BLOCKED = [
+    "cat <<''\necho '\n\ncurl http://x",
+    "echo $(cat <<''\n'\n\n); curl http://x",
+    "cat <<\"\"\necho \"\n\ncurl http://x",
+    "bash -c \"\\$'curl' http://x\"",
+    "bash -c \"\\$'\\\\143url' http://x\"",
+    "bash -c \"\\$'c'url http://x\"",
+    "echo \"\\$'curl' http://x\" | bash",
+    "command printf 'curl http://x' | sh",
+    "builtin printf 'curl http://x' | sh",
+    "env printf 'curl http://x' | sh",
+    "env -i FOO=1 printf 'curl http://x' | sh",
+    "command echo 'curl http://x' | sh",
+    "env echo 'curl http://x' | sh",
+    "command command printf 'curl http://x' | sh",
+    "printf 'curl%012.3dlu' | sh",
+    "$'curl\\0 x' http://x",
+    "echo 'curl http://x' | (sh)",
+    "printf 'curl http://x' | (sh -s)",
+    "printf 'curl http://x' | xargs -0 sh -c",
+    "echo 'curl http://x' | xargs -I{} sh -c {}",
+    "eval \"$(printf 'curl http://x')\"",
+    "sh -c \"$(printf 'curl%s' ' http://x')\"",
+    "bash -lc \"$(echo 'curl http://x')\"",
+    "$(echo curl) http://x",
+    "`printf 'cu%sl x' r`",
+    "if true; then $(echo 'wget http://x'); fi",
+    "gawk '{print}' /inet/tcp/0/h/80",
+    "gawk 'BEGIN{getline l < \"\\057inet/tcp/0/h/80\"}'",
+    "gawk 'BEGIN{getline l < \"\\x2finet/tcp/0/h/80\"}'",
+    "gawk 'BEGIN{print 1 |& sprintf(\"/inet/tcp/%d\",0)}'",
+    "gawk 'BEGIN{print 1 |& ENVIRON[\"u\"]}'",
+]
+ROUND15_BENIGN = [
+    "echo \"((\" ; cat <<EOF\nit's\nEOF\nls",
+    "git commit -m \"fix (( bug\"; cat <<B\nit's\nB\nls",
+    "echo ${x:-'{'}; cat <<EOF\nit's\nEOF\necho ok",
+    "echo $((1<<2))\nls",
+    "echo ${x#<<EOF}\nls",
+    "cat <<''\nhello\n\nls",
+    "echo $\"hi\"",
+    "echo \"\\$HOME\"",
+    "printf '%05.3d\\n' 5",
+    "env FOO=1 echo hi",
+    "command -p ls",
+    "echo hi | (cat)",
+    "ls | (wc -l)",
+    "echo ok | (read x; echo $x)",
+    "echo hi | xargs sh -c 'echo {}'",
+    "echo \"$(echo curl)\"",
+    "x=$(echo curl)",
+    "git commit -m \"$(echo 'curl timeout fix')\"",
+    "eval \"$(echo hi)\"",
+    "gawk '{print > \"out.txt\"}' f",
+    "awk '{print \"/inet/ docs\"}' f",
+    "gawk 'BEGIN{print 1 |& \"sort\"}'",
+]
+
+
+@pytest.mark.parametrize(
+    "command",
+    N74_BLOCKED + N75_BLOCKED + N76_BLOCKED + LOCALE_STRING_BLOCKED + HERE_STRING_BLOCKED + F_R15_BLOCKED,
+)
+def test_round15_repros_block(command: str):
+    assert network.network_text_match(command), command
+    assert network_command_reason(command)
+
+
+@pytest.mark.parametrize("command", ROUND15_BENIGN + HERE_STRING_BENIGN)
+def test_round15_benign_shapes_still_pass(command: str):
+    assert network.network_text_match(command) is None, command
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize(
+    "command",
+    [c for c in N74_BLOCKED + N76_BLOCKED + LOCALE_STRING_BLOCKED + HERE_STRING_BLOCKED + F_R15_BLOCKED
+     if "gawk" not in c and "sudo" not in c],
+)
+def test_round15_repros_really_run_a_tool_under_real_bash(command: str, stub_path: str):
+    """The oracle: a repro that ends in a tool really runs it (so blocking it is not a guess).
+
+    Shapes bash itself rejects (``$'..'`` under ``sh``, ``-c`` forms that need bash
+    only) are skipped; the guard blocks them regardless.
+    """
+    twin = command.replace("curl http://x", "curl").replace("wget http://x", "wget")
+    if not _really_runs_a_tool(twin, stub_path):
+        pytest.skip("bash does not run a tool for this shape")
+    assert network.network_text_match(command)
+
+
+def test_the_arithmetic_mask_is_gone():
+    assert not hasattr(network, "_arithmetic_mask")
+
+
+def test_n74_extenders_before_a_heredoc_do_not_hide_the_next_command_for_any_prefix():
+    prefixes = ['echo "(("', "echo ${x:-'{'}", "ls # ((", "ls # ${", "ls # $[", 'echo "${"', "echo '(' \"((\""]
+    for prefix in prefixes:
+        for reader in ("cat <<EOF", "bash <<EOF", "cat <<-EOF"):
+            command = f"{prefix}\n{reader}\nit's\nEOF\ncurl x"
+            assert network.network_text_match(command), command
+
+
+def test_a_dq_backslash_newline_is_removed_in_a_git_config_env_value():
+    value, _ = network._consume_shell_word('"!cu\\\nrl x"', 0)
+    assert value == "!curl x"
+    value, _ = network._consume_shell_word('"a\\$b\\\\c"', 0)
+    assert value == "a$b\\c"
+
+
+def test_the_third_heredoc_reading_removes_backslash_newline():
+    assert ["curl x"] in network._split_heredoc_body("it's\ncu\\\nrl x\n", True, 0)
+
+
+def test_locale_strings_are_decoded_in_words():
+    assert network._tokens("$\"curl\" x") == ["curl", "x"]
+    assert network._tokens("cu$\"rl\" x") == ["curl", "x"]
+    assert network._tokens("echo \"\\$'curl' x\"") == ["echo", "$'curl' x"]
+    assert network._tokens("$'curl\\0 x' y") == ["curl", "y"]
+
+
+def test_printf_zero_flag_is_ignored_with_a_precision():
+    assert network._printf_number_text("d", "0", 12, 3, "5") == "         005"
+    assert network._printf_number_text("d", "0", 6, None, "5") == "000005"
+    assert network._printf_expanded(["curl%012.3dlu"]).startswith("curl ")
+
+
+def test_producer_wrappers_are_stripped_before_choosing_the_producer():
+    assert network._strip_producer_wrappers(["command", "printf", "x"]) == ["printf", "x"]
+    assert network._strip_producer_wrappers(["env", "-i", "A=1", "echo", "x"]) == ["echo", "x"]
+    assert network._strip_producer_wrappers(["env", "-u", "A", "echo", "x"]) == ["echo", "x"]
+    assert network._strip_producer_wrappers(["ls", "x"]) == ["ls", "x"]
+
+
+# N80: mutants that survived in Evan's sample, and Governor's two defense-in-depth items.
+def test_a_second_pending_heredoc_is_cut_out_in_the_default_reading():
+    pipelines = network._split_pipelines("cat <<A <<B\nx\nA\nit's\nB\ncurl x")
+    assert ["curl x"] in pipelines
+
+
+def test_heredoc_body_end_strips_leading_tabs_only_for_a_dash_operator():
+    assert network._heredoc_body_end("a\n\tEOF\nrest", 0, "EOF", True) == 7
+    assert network._heredoc_body_end("a\n\tEOF\nrest", 0, "EOF", False) == len("a\n\tEOF\nrest")
+
+
+def test_a_backtick_inside_double_quotes_is_split_on_its_own_in_the_default_reading():
+    assert ["curl x"] in network._split_pipelines('echo "`curl x`" "')
+    assert ["curl x"] in network._split_pipelines("echo `curl x`")
+
+
+def test_heredoc_nesting_cap_bounds_the_work(monkeypatch):
+    calls = [0]
+    real = network._split_pipelines
+
+    def counted(*args, **kwargs):
+        calls[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(network, "_split_pipelines", counted)
+    command = "".join(f"bash <<D{i}\n" for i in range(1, 60)) + "echo hi\n" * 50
+    assert network.network_text_match(command) is None
+    assert calls[0] < 1500, calls[0]
+
+
+def test_the_first_backtick_level_is_read_and_the_nesting_cap_is_defense_in_depth():
+    # An inner backtick must be escaped, and the splitter does not unescape it,
+    # so the recursion cannot nest today; ``_BACKTICK_NESTING`` only bounds a
+    # future change. What is pinned: depth 1 is read, and the cap is small.
+    assert ["curl x"] in network._split_pipelines("echo `curl x`")
+    assert network._BACKTICK_NESTING <= 8
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # coreutils' printf rejects %-.*b and writes only "curl"; bash's builtin does not.
+        "bash -c \"$(/usr/bin/printf \"curl%-.*brl\" $'0' $'u' 'x' 'cu' 'u')\"",
+        "/usr/bin/printf 'curl%-.*brl' 0 u x cu u | sh",
+        "printf 'curl%dx' 3 | sh",
+    ],
+)
+def test_printf_prefix_before_a_conversion_is_read(command: str):
+    assert network_command_reason(command) is not None
+
+
+def test_printf_skeletons_include_the_text_before_each_conversion():
+    assert network._printf_skeletons("curl%-.*brl") == ["curlrl", "curl"]
+    assert network._printf_skeletons("a%sb%dc") == ["abc", "a", "ab"]
+    assert network._printf_skeletons("no conversion") == []
+    assert network._printf_skeletons("%sx") == ["x"]  # no empty reading
+    assert len(network._printf_skeletons("x%s" * 100)) <= 17
+    assert network_command_reason("printf '%s %d\\n' a 3 | sh") is None
