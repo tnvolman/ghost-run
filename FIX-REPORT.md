@@ -550,6 +550,58 @@ Survivors, none of them a missed catch:
 
 Full suite: **2188 passed, 7 skipped, 0 failed** (`timeout 1500 python3 -m pytest -o addopts= -q -p no:cacheprovider`, 76.79 s). `git diff --check`: clean. gitleaks 8.28.0: this diff has no leaks; the only `--no-git` hits are the pre-existing `tests/test_risk.py:27` generic-api-key `abcdef123456` (and its pycache).
 
+## Round 12b / 13 (Governor D9, Evan N60–N67, Sentinel comment-union and printf expander, on top of `e4594f3`)
+
+Local-only fix on `fix/safety-and-honesty`. No push, PR, or review request. Code+tests+product docs are `9a636501e4dc6f2a1820b584d8a622e02139c6b7`; this section is the second commit.
+
+### Blockers and how they are blocked
+
+- **N60 (Evan):** `plugin.yaml` is valid YAML again. The known-issues string no longer contains raw `\<LF>` or other illegal YAML escapes. `scripts/validate_local.py` exits `RESULT: PASS`. `test_plugin_yaml_parses_as_valid_yaml` loads the manifest with `yaml.safe_load`.
+- **B-R12b-1 / N61 (Governor + Evan) and Sentinel extras:** A `#` comment is decided from the raw text (`_hash_starts_comment`): only at the start of the command, or after an unescaped space, tab or newline, or after `;`, `&` or `|`; never after `)` or a backtick, and never after an escaped space or tab. `_scan_pipelines` then unions that comment reading with a second reading that does not treat `#` as a comment, so a `#` that is literal in bash cannot hide the following command. This covers Governor/Evan's `$(...)#`, backtick, `$((...))`, `<(...)`, `>(...)`, `echo a\ #b; curl x`, escaped-TAB, and `ls a\ #x && wget x`, and Sentinel's `${x:- #y}`, nested quotes inside `$(...)`, and `echo x\ #y; curl http://x`. `echo hi#curl` and `grep -F '# curl x' file` still pass. A unit test checks that the comment reading itself keeps `; curl` after an escaped space, so a buf-based comment rule cannot hide behind the union.
+- **N62 (Evan, same class as N52):** `_split_pipelines` recognizes `<<` / `<<-` (not `<<<`) outside quotes, skips the body until the delimiter line (leading tabs stripped for `<<-`) without changing quote state, and keeps the body as its own stage so it is still scanned but is not glued onto the command argv. Gluing had made `python3 - <<'EOF'` plus a body look like script arguments and skip the stdin scan of the full command. Pins: `cat <<EOF` / `it's` / `EOF` / `curl x`, the `<<'EOF'` / Don't forget form, `<<-`, a `"` in the body, and the existing `python3 - <<'EOF'\nimport socket\nEOF` cases. The `<<<` here-string pin is unchanged (Evan withdrew N56).
+- **N63 (docs):** The "linear, worst 0.89 s" wording is gone. Docs now say the regexes and awk lexer are linear in command length; stage and awk-scan caches are unbounded for the current command and cleared at the start of each analysis; a command that still exceeds 2 seconds is blocked as a timeout (fail closed). This re-sweep of the 318 shapes: **0.79 s** in-process and **0.82 s** through the watchdog (same worst shape: a quoted token of 4-byte characters in `python3 -c`). A cache-defeating flood of 40 distinct awk stages near the cap is **0.04 s** in-process and **0.09 s** through the watchdog (Evan had measured 10.3 s in-process at `e4594f3` when the 32-entry LRU evicted). The documented 0.89 s figure is kept as a previously measured bound under load and is not exceeded here.
+- **N64:** `_WORKER_EXECUTABLE = os.path.realpath(sys.executable)` is captured at import and used for every worker. Replacing a user-owned venv `bin/python` symlink mid-session does not change the worker. A user-writable base interpreter or standard library (some uv, pyenv, or conda installs) can still disarm it; that remaining gap is documented. The packaged-build test monkeypatches `_WORKER_EXECUTABLE`.
+
+### SHOULD / LOWER
+
+- **Printf expander (Sentinel HIGH + N57 leftovers):** A missing argument is empty (`*` is 0), the rest of the format is still emitted, and the format is reused while arguments remain. `printf '%scurl http://x' | sh`, `cu%srl`, `%.3s` / `%*s` / `%.*s` / `%c%c%c%c` / `%-s` / `%1s`, and short `\u` / `\U` (`\u63url`) all block. Pins and a direct `_printf_expanded` unit test.
+- **GIT_CONFIG_VALUE_\* env aliases** and **gawk `print >` / `>> "/inet/…"`** are blocked. `git -c core.sshCommand` and `url.*.insteadOf` are pinned.
+- **N65:** Interpreter-string escapes in inline code (`python3 -c` hex-escaped curl, octal, Python named unicode escapes, node unicode-brace, awk `-v` octal) remain a documented gap.
+- **N66 tests added:** tab before `#` then a command on the next line; multi-char `%c`; `%-s` / `%1s`; sshCommand / insteadOf; empty `_FROZEN_SOURCE` fails closed as `guard-error`; workdir-outside block message does not echo the path.
+- **N67:** `_without_line_continuations` is deleted (already done in this working tree before the mutation run). C4 is N/A.
+- **Fail-closed message (Sentinel LOW):** When the continuation fail-closed path is what blocks, the message names the program and the cause "line continuation plus tool name", without repeating the command text.
+- **Lua `\z`:** still documented as an unconfirmed gap (no lua on the box).
+- **Concurrent call-id markers:** already in this tree; tests assert `call-a` / `call-b` uniqueness without echoing paths.
+
+### Mutations at this tree
+
+Harness `/var/tmp/gr-r11/mutate11.py` + `/var/tmp/gr-r11/muts_r12.py` (four shards under `/var/tmp/gr-r16/mut-s{0-3}.log`). Pattern-count ≠ 1 is **not applied** (not counted as killed).
+
+| | Count |
+|---|---|
+| Applied | **292** |
+| Killed | **288** |
+| Survived | **4** |
+| Not applicable | **50** |
+
+New / updated mutants that were killed: comment union off (`${x:- #y}`), B-R12b-1 comment-from-buf (comment reading keeps `; curl` after an escaped space), printf format-only skipped, printf missing-arg-stops, printf no format reuse, printf precision ignored, awk alias copies off, and the new F2 fail-closed-off on `_code_network_hit`.
+
+Survivors, none of them a missed catch:
+
+- **S2 extras depth** and **G depth branch (equivalent?)** — same equivalent pair as at `e4594f3` / `8d1e0eb`.
+- **N29 awk stdin pieces (r12)** — same as at `e4594f3`: dropping the per-piece scan still leaves the joined text.
+- **F2 context is uniform delete** — still equivalent given the fail-closed backstop.
+
+**C4 join only LF** is now N/A (`_without_line_continuations` is gone). The old F2 awk fail-closed-off pattern is N/A; the new one on `_code_network_hit` was killed.
+
+### Suite, timing, harnesses, leaks
+
+Full suite: **2247 passed, 7 skipped, 0 failed** (`timeout 1500 python3 -m pytest -o addopts= -q -p no:cacheprovider`, 76.54 s). `scripts/validate_local.py`: **PASS**. `plugin.yaml` parses with `yaml.safe_load`. `git diff --check`: clean. gitleaks 8.28.0: this diff has no leaks; the only `--no-git` hits are the pre-existing `tests/test_risk.py:27` generic-api-key `abcdef123456` (and its pycache).
+
+Sentinel harness copies under `/var/tmp/gr-r16/` (originals under `/workspace/ghost-run-review/harness-r12/` untouched), loading this tree: `cont.py` 290/172 executing, **0 executing-and-allowed**, **0 regressions** vs a2455a0, 60 over-blocks. `awkfuzz2.py` seed 1, 2500 programs: mawk **0/1043**, gawk **0/1466** executing-and-allowed.
+
+Timing, 318 shapes, cap in place: **0.79 s** in the analysis alone and **0.82 s** through the watchdog (worst: a quoted token of 4-byte characters in `python3 -c`). Cache-defeating 40 distinct awk stages near the cap: **0.04 s** / **0.09 s**. The documented 0.89 s bound is not exceeded.
+
 ## Open items (not done; each is bigger than this scope)
 
 - **Terminal and Verify are still unconfined.** That is now documented, not fixed. The spec's answer is to rely on host sandboxes.
@@ -559,5 +611,5 @@ Full suite: **2188 passed, 7 skipped, 0 failed** (`timeout 1500 python3 -m pytes
 - **`apply --all` and CLI/slash apply have no HIGH confirm** (spec R7). `--all` will apply HIGH changes without a prompt.
 - **Not done from the spec:** snapshot/undo/audit log (PR-4), a Verify result bound to the diff fingerprint, `copytree` for added directories (it still follows in-tree symlinks the way it did before), MED pre-selection in the UI, risk scoring v2, and auto-apply.
 - **Unverified:** a live Hermes host run (no Hermes install here; the middleware and hook were exercised through the test suite only); Windows (hard-link and symlink tests are skipped on win32); macOS (tests ran on Linux only).
-- **Review still needed:** Governor, Evan and Sentinel all reviewed `8d1e0eb` (FIX / FAIL for push / FIX-FIRST). This round-12 SHA has not been re-reviewed. A PR surface check (title, body, README, `plugin.yaml` claims) is required at the new SHA before anyone asks Michael for a push. A new SHA voids the earlier verdicts.
+- **Review still needed:** Governor, Evan and Sentinel all reviewed `8d1e0eb` (FIX / FAIL for push / FIX-FIRST). Governor, Evan and Sentinel reviewed `e4594f3` (FIX / FAIL / the comment-union and printf notes folded here). `9a63650` has not been re-reviewed. A PR surface check (title, body, README, `plugin.yaml` claims) is required at the new SHA before anyone asks Michael for a push. A new SHA voids the earlier verdicts.
 - **Not addressed from the ENG report:** S2 (edits to the guard's own code or `.hermes/plugins/ghost-run/**` still score LOW; not claimed anywhere), A3 (directory-kind changes unreachable today), and the macOS case-insensitive path check (Linux box only).
