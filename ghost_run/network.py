@@ -47,9 +47,9 @@ NETWORK_TOOLS: FrozenSet[str] = frozenset(
 #
 # It cannot see what a script, a variable (``c=curl; $c x``), an alias, a
 # compiled program or a file the agent just wrote will do when it runs. It
-# does not undo shell expansion or encoding either: ``curl${IFS}x``, brace
-# expansion (``{curl,x}``), ANSI-C quoting (``$'\\x63url'``), globs
-# (``/usr/bin/cu?l``) and ``base64 -d | sh`` all get past it. Use a real
+# does not undo most shell expansion or encoding either: ``curl${IFS}x``,
+# brace expansion (``{curl,x}``), globs (``/usr/bin/cu?l``) and
+# ``base64 -d | sh`` all get past it (ANSI-C ``$'...'`` is decoded). Use a real
 # sandbox (Claude Code or Cursor sandboxing, a container, a VM) when you need
 # isolation.
 # ---------------------------------------------------------------------------
@@ -267,10 +267,57 @@ _BLANKS = re.compile(r"[ \t\r\n]+")
 _SHLEX_SPECIAL = re.compile(r"['\"\\#]")
 
 
+def _decode_ansi_c_quotes(segment: str) -> str:
+    """Rewrite each unquoted ``$'...'`` as the plain single-quoted text bash makes.
+
+    ``$'curl' x`` runs ``curl``; ``$'\x63url'`` too. Escapes are decoded as
+    bash's ``$'...'`` does (the same table ``printf`` uses). Inside ``"..."``
+    the ``$'`` is literal and is left alone. An unclosed ``$'`` is left as is.
+    """
+    out: List[str] = []
+    i, n = 0, len(segment)
+    quote = ""
+    while i < n:
+        c = segment[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(segment[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c == "\\" and i + 1 < n:
+            out.append(segment[i : i + 2])
+            i += 2
+            continue
+        if c == "$" and i + 1 < n and segment[i + 1] == "'":
+            j = i + 2
+            while j < n and segment[j] != "'":
+                j += 2 if segment[j] == "\\" else 1
+            if j >= n:
+                out.append(segment[i:])
+                break
+            raw = segment[i + 2 : j].replace("\\'", "\0q")
+            text = (_producer_unescape(raw) or raw).replace("\0q", "'")
+            out.append("'" + text.replace("'", "'\\''") + "'")
+            i = j + 1
+            continue
+        if c in "'\"":
+            quote = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 @functools.lru_cache(maxsize=None)
 def _tokens_cached(segment: str) -> tuple:
     # shlex is slow on a long segment (about 5 s for 500 KB). Without a quote,
     # backslash or comment character it only splits on blanks, so do that.
+    if "$'" in segment:
+        segment = _decode_ansi_c_quotes(segment)
     if not _SHLEX_SPECIAL.search(segment):
         return tuple(tok for tok in _BLANKS.split(segment) if tok)
     try:
@@ -343,7 +390,7 @@ def _git_config_looks_like_network(args: List[str]) -> Optional[str]:
     return None
 
 
-_GIT_ENV_VALUE = re.compile(r"GIT_CONFIG_VALUE_\d+=", re.IGNORECASE)
+_GIT_ENV_VALUE = re.compile(r"GIT_CONFIG_(?:VALUE_\d+|PARAMETERS)=", re.IGNORECASE)
 
 
 def _consume_shell_word(text: str, i: int) -> Tuple[str, int]:
@@ -375,13 +422,20 @@ def _consume_shell_word(text: str, i: int) -> Tuple[str, int]:
 
 
 def _git_env_assignment_looks_like_network(command: str) -> Optional[str]:
-    """``GIT_CONFIG_VALUE_0='!curl x' git x`` is a config alias, like ``git -c``."""
-    if "GIT_CONFIG_VALUE_" not in command and "GIT_CONFIG_VALUE_" not in command.upper():
+    """``GIT_CONFIG_VALUE_0='!curl x' git x`` is a config alias, like ``git -c``.
+
+    ``GIT_CONFIG_PARAMETERS="'alias.x'='!curl x'"`` is read the same way. A
+    value that comes from a variable or a substitution (``"$v"``, ``$(...)``)
+    cannot be read, so it is blocked (fail closed).
+    """
+    if "GIT_CONFIG_" not in command.upper():
         return None
     for match in _GIT_ENV_VALUE.finditer(command):
         value, _ = _consume_shell_word(command, match.end())
         if not value:
             continue
+        if "$" in value or "`" in value:
+            return "git -c: config value from a variable"
         candidates = (value, *_continuation_scripts(value))
         if any(
             c.lstrip().startswith("!")
@@ -439,15 +493,23 @@ def _read_heredoc_delimiter(command: str, i: int) -> Tuple[str, int]:
                 chars.append(c)
             i += 1
             continue
+        if c == "$" and i + 1 < n and command[i + 1] == "'":
+            # ``<<$'EOF'`` delimits on ``EOF`` (escapes are rare here; an
+            # undecoded one only makes the body run to the end, still scanned).
+            i += 1
+            continue
         if c in "'\"":
             quote = c
             i += 1
+            continue
+        if c == "\\" and i + 1 < n and command[i + 1] == "\n":
+            i += 2  # a line continuation is removed, as bash does
             continue
         if c == "\\" and i + 1 < n:
             chars.append(command[i + 1])
             i += 2
             continue
-        if c in " \t\n;&|()`":
+        if c in " \t\n;&|()`<>":
             break
         chars.append(c)
         i += 1
@@ -469,8 +531,146 @@ def _heredoc_body_end(command: str, start: int, delim: str, strip_tabs: bool) ->
     return n
 
 
-def _split_pipelines(command: str, comments: bool = True) -> List[List[str]]:
-    """Split *command* into pipelines (stages joined only by ``|``)."""
+_HEREDOC_NESTING = 3
+
+
+def _arithmetic_mask(command: str) -> Optional[bytearray]:
+    """Positions inside ``$((...))``, ``((...))``, ``$[...]`` or ``${...}`` (1), else 0.
+
+    ``<<`` there is a shift or a pattern, not a heredoc (``echo $((1<<2))``,
+    ``${x#<<EOF}``). Quotes are
+    skipped roughly; an over-wide mask only stops a heredoc from opening,
+    and the text is then read as commands, which can only over-block.
+    """
+    if "((" not in command and "$[" not in command and "${" not in command:
+        return None
+    n = len(command)
+    mask = bytearray(n)
+    paren = brack = brace = 0
+    i = 0
+    while i < n:
+        c = command[i]
+        if paren or brack or brace:
+            mask[i] = 1
+            if brace:
+                if c == "{":
+                    brace += 1
+                elif c == "}":
+                    brace -= 1
+            elif paren:
+                if c == "(":
+                    paren += 1
+                elif c == ")":
+                    paren -= 1
+            else:
+                if c == "[":
+                    brack += 1
+                elif c == "]":
+                    brack -= 1
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'":
+            j = command.find("'", i + 1)
+            i = n if j < 0 else j + 1
+            continue
+        if command.startswith("((", i):
+            mask[i] = mask[i + 1] = 1
+            paren = 2
+            i += 2
+            continue
+        if command.startswith("$[", i):
+            mask[i] = mask[i + 1] = 1
+            brack = 1
+            i += 2
+            continue
+        if command.startswith("${", i):
+            mask[i] = mask[i + 1] = 1
+            brace = 1
+            i += 2
+            continue
+        i += 1
+    return mask
+
+
+def _heredoc_starts_at(command: str, i: int, arith: Optional[bytearray]) -> bool:
+    """True when the unquoted ``<`` at *i* opens ``<<WORD`` / ``<<-WORD``.
+
+    Not the here-string ``<<<`` (at its first, second or third ``<``), and
+    not a shift inside ``$((...))``, ``((...))`` or ``$[...]``.
+    """
+    n = len(command)
+    if not (command[i] == "<" and i + 1 < n and command[i + 1] == "<"):
+        return False
+    if i + 2 < n and command[i + 2] == "<":
+        return False
+    if i > 0 and command[i - 1] == "<":
+        return False
+    return not (arith is not None and arith[i])
+
+
+def _split_heredoc_body(body: str, comments: bool, depth: int) -> List[List[str]]:
+    """Read a heredoc body as shell text: once whole, and once line by line.
+
+    A shell that reads the body (``bash <<EOF``, ``cat <<EOF | sh``,
+    ``source /dev/stdin <<EOF``) runs every line, so every line is checked
+    as a command. The whole-body reading keeps a quote or continuation that
+    spans lines; the per-line reading keeps a stray quote on one line from
+    hiding the next. Data-only bodies are read the same way, which can
+    over-block (a body line that starts with ``curl``).
+    """
+    out: List[List[str]] = []
+    seen = set()
+
+    def add(pipes: List[List[str]]) -> None:
+        for pipe in pipes:
+            key = tuple(pipe)
+            if key not in seen:
+                seen.add(key)
+                out.append(pipe)
+
+    if depth < _HEREDOC_NESTING:
+        add(_split_pipelines(body, comments, True, depth + 1))
+    for line in body.splitlines():
+        if line.strip():
+            add(_split_pipelines(line, comments, False, depth + 1))
+    return out
+
+
+def _backtick_end(command: str, i: int) -> int:
+    """Index of the backtick closing the one at *i*, or ``len(command)``.
+
+    Inside backquotes bash looks only for the next unescaped backtick; quotes
+    there do not count (`` `${x#"a` `` ends at the second backtick).
+    """
+    n = len(command)
+    j = i + 1
+    while j < n:
+        if command[j] == "\\":
+            j += 2
+            continue
+        if command[j] == "`":
+            return j
+        j += 1
+    return n
+
+
+_BACKTICK_NESTING = 8
+
+
+def _split_pipelines(
+    command: str, comments: bool = True, heredocs: bool = True, _depth: int = 0
+) -> List[List[str]]:
+    """Split *command* into pipelines (stages joined only by ``|``).
+
+    With *heredocs*, a ``<<WORD`` body is cut out (quotes in it do not
+    change quote state) and read as shell text on its own. A heredoc whose
+    delimiter never appears takes the rest of the command as its body, which
+    is then read the same way (scan the rest, not skip it).
+    """
+    arith = _arithmetic_mask(command) if heredocs and "<<" in command else None
     pipelines: List[List[str]] = []
     pipeline: List[str] = []
     buf: List[str] = []
@@ -492,7 +692,16 @@ def _split_pipelines(command: str, comments: bool = True) -> List[List[str]]:
 
     while i < n:
         c = command[i]
-        if quote == "'":
+        if quote == "$'":
+            # ANSI-C quoting: a backslash escapes the next character, so
+            # ``$'\''`` is one quote and does not swallow ``; curl x``.
+            buf.append(c)
+            if c == "\\" and i + 1 < n:
+                i += 1
+                buf.append(command[i])
+            elif c == "'":
+                quote = ""
+        elif quote == "'":
             buf.append(c)
             if c == "'":
                 quote = ""
@@ -505,6 +714,16 @@ def _split_pipelines(command: str, comments: bool = True) -> List[List[str]]:
                 buf.append(c)
                 i += 1
                 buf.append(command[i])
+            elif c == "`":
+                # A backquote inside "..." runs; a quote inside it does not
+                # close the "...". Its text is read as commands too.
+                j = _backtick_end(command, i)
+                buf.append(command[i : j + 1])
+                if _depth < _BACKTICK_NESTING:
+                    pipelines.extend(
+                        _split_pipelines(command[i + 1 : j], comments, heredocs, _depth + 1)
+                    )
+                i = j
             else:
                 buf.append(c)
                 if c == '"':
@@ -524,9 +743,7 @@ def _split_pipelines(command: str, comments: bool = True) -> List[List[str]]:
                 break
             i = j
             continue
-        elif c == "<" and i + 1 < n and command[i + 1] == "<" and not (
-            i + 2 < n and command[i + 2] == "<"
-        ):
+        elif heredocs and c == "<" and _heredoc_starts_at(command, i, arith):
             # ``<<WORD`` / ``<<-WORD``, not the here-string ``<<<``. A quote
             # inside the body must not change quote state, or later commands
             # stay hidden (``cat <<EOF`` / ``it's`` / ``EOF`` / ``curl x``).
@@ -544,24 +761,43 @@ def _split_pipelines(command: str, comments: bool = True) -> List[List[str]]:
                 pending_heredocs.append((delim, strip_tabs))
             i -= 1
         elif c == "\n" and pending_heredocs:
-            # Bodies start at the newline that ends the command line. Attach
-            # each body to the last flushed stage so the text is still scanned,
-            # without parsing quotes in it.
+            # Bodies start at the newline that ends the command line. Each body
+            # is cut out without parsing its quotes, then read as shell text
+            # (whole and line by line) so a shell reading it is still checked.
             flush_pipeline()
             i += 1
             for delim, strip_tabs in pending_heredocs:
                 end = _heredoc_body_end(command, i, delim, strip_tabs)
                 body = command[i:end]
-                # Own stage: do not glue the body onto the command argv
-                # (``python3 - <<'EOF'`` plus body would look like script
-                # arguments and skip the stdin scan of *full*). Quotes in
-                # the body are not parsed. A body that names a tool is still
-                # scanned (over-approximate).
+                # Drop the closing delimiter line: it is not a command.
+                lines = body.split("\n")
+                if lines and lines[-1] == "":
+                    lines.pop()
+                if lines and (lines[-1].lstrip("\t") if strip_tabs else lines[-1]) == delim:
+                    body = "\n".join(lines[:-1])
+                # Not glued onto the command argv (``python3 - <<'EOF'`` plus
+                # its body must still look like a stdin interpreter).
                 if body.strip():
-                    pipelines.append([body])
+                    pipelines.extend(_split_heredoc_body(body, comments, _depth))
                 i = end
             pending_heredocs.clear()
             continue
+        elif c == "`":
+            # Command substitution: split its text on its own, so a quote
+            # inside it does not change the quote state out here.
+            j = _backtick_end(command, i)
+            flush_pipeline()
+            if _depth < _BACKTICK_NESTING:
+                pipelines.extend(
+                    _split_pipelines(command[i + 1 : j], comments, heredocs, _depth + 1)
+                )
+            else:
+                pipelines.append([command[i + 1 : j]])
+            i = j
+        elif c == "$" and i + 1 < n and command[i + 1] == "'":
+            quote = "$'"
+            buf.append("$'")
+            i += 1
         elif c in "'\"":
             quote = c
             buf.append(c)
@@ -947,6 +1183,72 @@ def _printf_int_arg(text: str) -> int:
         return 0
 
 
+_PRINTF_CONVERSIONS = frozenset("diouxXfFeEgGaAcsSbq")
+_PRINTF_NUMERIC = frozenset("diouxXfFeEgGaA")
+_PRINTF_SPEC = re.compile(r"%(?:%|[-+#0 ]*(?:\*|\d+)?(?:\.(?:\*|\d*))?[hlLjzt]*[A-Za-z]?)")
+
+
+def _printf_int_value(text: str) -> int:
+    """The number bash's printf reads from *text* (``0x1f``, ``017``, ``'c``); 0 if none."""
+    s = text.strip()
+    if s[:1] in ("'", '"'):
+        return ord(s[1]) if len(s) > 1 else 0
+    sign = -1 if s[:1] == "-" else 1
+    s = s.lstrip("+-")
+    if s[:2].lower() == "0x":
+        digits, base = re.match(r"[0-9A-Fa-f]*", s[2:]).group(0), 16
+    elif s[:1] == "0":
+        digits, base = re.match(r"[0-7]*", s).group(0), 8
+    else:
+        digits, base = re.match(r"[0-9]*", s).group(0), 10
+    return sign * int(digits, base) if digits else 0
+
+
+def _printf_number_text(conv: str, flags: str, width: int, precision, arg: str) -> str:
+    """What C printf writes for one numeric conversion (``%x`` of 12 is ``c``)."""
+    spec = "%" + flags + (str(min(width, 64)) if width else "")
+    if precision is not None:
+        spec += "." + str(max(0, min(precision, 64)))
+    if conv in "diouxX":
+        value = _printf_int_value(arg)
+        if conv == "u":
+            conv, value = "d", value % (1 << 64)
+        elif conv in "oxX" and value < 0:
+            value %= 1 << 64
+        elif conv == "i":
+            conv = "d"
+        if precision == 0 and value == 0:
+            # C writes no digits for a zero value at precision 0.
+            return " " * min(width, 64) if width else ("+" if "+" in flags else " " if " " in flags else "")
+        try:
+            return (spec + conv) % value
+        except (TypeError, ValueError):
+            return ""
+    try:
+        value = float(arg.strip() or 0)
+    except ValueError:
+        value = float(_printf_int_value(arg))
+    if conv in "aA":
+        return value.hex()
+    try:
+        return (spec + conv) % value
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+def _printf_skeletons(fmt: str) -> List[str]:
+    """*fmt* with every conversion written as nothing.
+
+    A conversion can write nothing (a missing argument, ``%.0s``, ``%.0d``
+    of 0), so this reading catches a tool name joined across one
+    (``cu%.0drl x``) whatever the argument parsing does. It can over-block
+    ``printf 'cu%srl' X | sh``.
+    """
+    if "%" not in fmt:
+        return []
+    return [_PRINTF_SPEC.sub(lambda m: "%" if m.group(0) == "%%" else "", fmt)]
+
+
 def _printf_expanded(pieces: List[str]) -> str:
     """Best-effort reconstruction of what ``printf FORMAT ARGS...`` writes.
 
@@ -964,6 +1266,8 @@ def _printf_expanded(pieces: List[str]) -> str:
     fmt, args = pieces[0], list(pieces[1:])
     if "%" not in fmt:
         return ""
+
+    stopped = [False]
 
     def apply(ai: int) -> Tuple[List[str], int, int]:
         out: List[str] = []
@@ -989,14 +1293,23 @@ def _printf_expanded(pieces: List[str]) -> str:
                 i += 2
                 continue
             i += 1
+            left = False
+            flag_start = i
             while i < n and fmt[i] in "-+#0 ":
+                left = left or fmt[i] == "-"
                 i += 1
+            flags = fmt[flag_start:i]
+            width = 0
             if i < n and fmt[i] == "*":
-                take()
+                width = _printf_int_arg(take())
                 i += 1
             elif i < n and fmt[i].isdigit():
+                start = i
                 while i < n and fmt[i].isdigit():
                     i += 1
+                width = int(fmt[start:i], 10)
+            if width < 0:
+                left, width = True, -width
             precision = None
             if i < n and fmt[i] == ".":
                 i += 1
@@ -1014,19 +1327,28 @@ def _printf_expanded(pieces: List[str]) -> str:
                 break
             conv = fmt[i]
             i += 1
-            if conv == "%":
-                out.append("%")
-                continue
+            if conv not in _PRINTF_CONVERSIONS:
+                # bash stops at an invalid conversion (``%5%``) and writes
+                # nothing more, so the output ends here.
+                stopped[0] = True
+                break
             arg = take()
+            if conv in _PRINTF_NUMERIC:
+                out.append(_printf_number_text(conv, flags, width, precision, arg))
+                continue
             if conv == "c":
                 piece = arg[:1]
             elif conv == "b":
                 piece = _producer_unescape(arg) or arg
             else:
                 piece = arg
-                if conv in "sS" and precision is not None and precision >= 0:
-                    piece = piece[:precision]
-            out.append(piece)
+            if conv in "sSbq" and precision is not None and precision >= 0:
+                piece = piece[:precision]
+            # Width pads with spaces (``printf 'curl%9s' x`` writes
+            # ``curl        x``, a separate word). The cap keeps a huge width
+            # from building a huge string; a pad that long is still a pad.
+            pad = " " * max(0, min(width, 64) - len(piece))
+            out.append(piece + pad if left else pad + piece)
         return out, ai, consumed
 
     chunks: List[str] = []
@@ -1036,7 +1358,7 @@ def _printf_expanded(pieces: List[str]) -> str:
         first = False
         part, ai, consumed = apply(ai)
         chunks.extend(part)
-        if consumed == 0:
+        if consumed == 0 or stopped[0]:
             break
     return "".join(chunks)
 
@@ -1083,9 +1405,10 @@ def _check_pipe_to_shell(
         texts += [d for d in map(_producer_unescape, texts) if d]
         if prog == "printf":
             expanded = _printf_expanded(pieces)
-            if expanded:
-                texts.append(expanded)
-                decoded = _producer_unescape(expanded)
+            extra = ([expanded] if expanded else []) + _printf_skeletons(pieces[0])
+            for text in extra:
+                texts.append(text)
+                decoded = _producer_unescape(text)
                 if decoded:
                     texts.append(decoded)
         if awk_stdin:
@@ -1639,17 +1962,52 @@ def _continuation_scripts(text: str) -> Tuple[str, ...]:
 _CONTINUATION_CAUSE = "line continuation plus tool name"
 
 
+_INET = re.compile(r"/inet[46]?/")
+
+
+def _has_inet(text: str) -> bool:
+    """gawk special files ``/inet/``, ``/inet4/`` and ``/inet6/`` open sockets."""
+    return "/inet" in text and _INET.search(text) is not None
+
+
+# A tool name used as a variable or attribute (``nc = 3``, ``nc + 1``,
+# ``nc.variables``, ``zeros(nc)``). Each of these, run as a command, is a
+# different word (``curl.x``, ``curl=1``) or curl/nc/ssh with no target
+# (``$(curl)``). ``,`` (brace expansion), ``<`` / ``>`` (a redirect before the
+# URL) and ``*`` (a glob) are not on the list: those can still run the tool.
+_TOOL_AS_IDENTIFIER = re.compile(r"[ \t]*[=+/.)\]\[:%!]")
+
+
+def _names_a_tool(text: str) -> bool:
+    """A denylisted tool name that is not only a variable or attribute."""
+    for match in _SPAWN_TOOL.finditer(text):
+        start = match.start()
+        if start and text[start - 1] in ".$":
+            continue  # ``np.nc`` or ``$nc``
+        if _TOOL_AS_IDENTIFIER.match(text, match.end()):
+            continue
+        return True
+    return False
+
+
 def _continuation_hides_a_tool(*texts: str) -> bool:
-    """True when a continuation is present and a denylisted tool appears in any reading."""
+    """True when a continuation is present and a denylisted tool appears in any reading.
+
+    A tool name only used as a variable or attribute (``nc = 3``) does not
+    count, so ordinary code with a continuation is not blocked for it.
+    """
     for text in texts:
         if not text or _LINE_CONTINUATION.search(text) is None:
             continue
-        if _SPAWN_TOOL.search(text) or "/inet/" in text:
+        if _names_a_tool(text) or _has_inet(text):
             return True
         for variant in _continuation_scripts(text):
-            if _SPAWN_TOOL.search(variant) or "/inet/" in variant:
+            if _names_a_tool(variant) or _has_inet(variant):
                 return True
     return False
+
+
+_LUA_Z = re.compile(r"\\z\s*")
 
 
 def _code_network_hit(code: str, program: str, label: str) -> Optional[str]:
@@ -1661,6 +2019,11 @@ def _code_network_hit(code: str, program: str, label: str) -> Optional[str]:
         return label
     if _continuation_hides_a_tool(code):
         return f"{label}: {_CONTINUATION_CAUSE}"
+    if program.startswith("lua") and "\\z" in code:
+        # Lua 5.2+ ``\z`` in a string skips the following whitespace
+        # (``"cu\z   rl x"`` is ``"curl x"``).
+        if _code_looks_like_network_once(_LUA_Z.sub("", code), program):
+            return label
     return None
 
 
@@ -1946,12 +2309,24 @@ def _stage_is_stdin_interpreter(toks: List[str], depth: int, budget: List[int]) 
     return any(_stage_is_stdin_interpreter(c, depth + 1, budget) for c in candidates)
 
 
-def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
-    tool_anywhere = bool(_SPAWN_TOOL.search(script)) or "/inet/" in script
-    if not tool_anywhere and not cmd_vars:
+def _awk_network_pipe(script: str, cmd_vars: set, inet_vars: frozenset = frozenset()) -> bool:
+    tool_anywhere = bool(_SPAWN_TOOL.search(script)) or _has_inet(script)
+    may_redirect = '"' in script and (
+        "getline" in script or "|&" in script or ">" in script
+    )
+    if not tool_anywhere and not cmd_vars and not may_redirect:
         return False
     toks, uncertain = _awk_lex(script)
+    if may_redirect and not tool_anywhere:
+        # ``"/in" "et/tcp/0/h/80"``: awk joins adjacent strings. Join every
+        # literal and fail closed if a gawk socket path appears.
+        joined = "".join(script[s + 1 : e - 1] for kind, s, e in toks if kind == _K_STR)
+        if _has_inet(joined):
+            return True
     cmd_vars = set(cmd_vars)
+    # Variables that hold a gawk socket path; only these make ``> v`` a hit
+    # (``f = "curl.txt"; print > f`` is a file named after the tool).
+    inet_vars = set(inet_vars)
     count = len(toks)
 
     def is_getline(index: int) -> bool:
@@ -1987,7 +2362,7 @@ def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
         if kind != _K_STR:
             continue
         body = script[s:e]
-        tool_in = bool(_SPAWN_TOOL.search(body)) or "/inet/" in body
+        tool_in = bool(_SPAWN_TOOL.search(body)) or _has_inet(body)
         eq = before(idx)
         if (
             tool_in
@@ -1996,8 +2371,10 @@ def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
             and toks[eq - 1][0] == _K_WORD
         ):
             cmd_vars.add(script[toks[eq - 1][1] : toks[eq - 1][2]])
+            if _has_inet(body):
+                inet_vars.add(script[toks[eq - 1][1] : toks[eq - 1][2]])
         # gawk ``getline l < "/inet/tcp/0/h/80"`` is a redirect, not a pipe.
-        if tool_in and "/inet/" in body:
+        if tool_in and _has_inet(body):
             prev = before(idx)
             if prev >= 0 and script[toks[prev][1] : toks[prev][2]] in ("<", ">", ">>"):
                 return True
@@ -2008,29 +2385,104 @@ def _awk_network_pipe(script: str, cmd_vars: set) -> bool:
         if tool_anywhere and _awk_pipe_target_runs_code(body.strip('"')):
             return True
     if cmd_vars:
-        # ``c = "curl x"; d = c; print 1 | d``: copy a command variable.
-        changed = True
-        while changed:
-            changed = False
-            for idx, (kind, s, e) in enumerate(toks):
-                if kind != _K_WORD or idx + 2 >= count:
-                    continue
-                if toks[idx + 1][0] != _K_EQ or toks[idx + 2][0] != _K_WORD:
-                    continue
-                lhs = script[s:e]
-                rhs = script[toks[idx + 2][1] : toks[idx + 2][2]]
-                if rhs in cmd_vars and lhs not in cmd_vars:
-                    cmd_vars.add(lhs)
-                    changed = True
+        # ``c = "curl x"; d = c; print 1 | d`` (also ``d = (c)``): copy a
+        # command variable. One pass builds rhs -> lhs edges, then a worklist
+        # walks them, so a long chain stays linear.
+        copies: dict = {}
+        for idx, (kind, s, e) in enumerate(toks):
+            if kind != _K_WORD or idx + 2 >= count or toks[idx + 1][0] != _K_EQ:
+                continue
+            j = idx + 2
+            opened = 0
+            while j < count and is_paren(j, "("):
+                opened += 1
+                j += 1
+            if j >= count or toks[j][0] != _K_WORD:
+                continue
+            closed = 0
+            k = j + 1
+            while closed < opened and k < count and is_paren(k, ")"):
+                closed += 1
+                k += 1
+            if closed != opened:
+                continue
+            rhs = script[toks[j][1] : toks[j][2]]
+            copies.setdefault(rhs, []).append(script[s:e])
+        for names in (cmd_vars, inet_vars):
+            work = list(names)
+            while work:
+                for lhs in copies.get(work.pop(), ()):
+                    if lhs not in names:
+                        names.add(lhs)
+                        work.append(lhs)
         for idx, (kind, s, e) in enumerate(toks):
             if kind == _K_WORD and script[s:e] in cmd_vars and (
                 piped_to(idx) or piped_from(idx)
+            ):
+                return True
+            # ``s = "/inet/tcp/0/h/80"; getline l < s`` or ``print > s``.
+            if kind == _K_WORD and script[s:e] in inet_vars:
+                prev = before(idx)
+                if prev >= 0 and script[toks[prev][1] : toks[prev][2]] in ("<", ">", ">>"):
+                    return True
+    if tool_anywhere:
+        # ``print 1 | f()``: the command comes from a function. Fail closed
+        # when the program also names a tool.
+        for idx, (kind, s, e) in enumerate(toks):
+            if (
+                kind == _K_WORD
+                and piped_to(idx)
+                and idx + 1 < count
+                and is_paren(idx + 1, "(")
+                and script[s:e] != "getline"
             ):
                 return True
     # The lexer could not classify the program cleanly: block whenever a tool
     # name and a pipe or getline both appear anywhere in it.
     # The check reads the raw text because an unclassified region may hide tokens.
     return uncertain and ("|" in script or "getline" in script)
+
+
+_AWK_OPERAND_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _awk_join_adjacent_strings(script: str) -> Optional[str]:
+    """*script* with each run of adjacent string literals joined into one.
+
+    awk concatenates ``"cu" "rl x"`` into ``"curl x"``; the token checks see
+    one literal per token, so the joined reading is scanned as well. Returns
+    None when no two literals are adjacent.
+    """
+    if script.count('"') < 4:
+        return None
+    toks, _ = _awk_lex(script)
+    out: List[str] = []
+    last = 0
+    changed = False
+    idx = 0
+    count = len(toks)
+    while idx < count:
+        kind, s, e = toks[idx]
+        if kind != _K_STR:
+            idx += 1
+            continue
+        j = idx
+        while (
+            j + 1 < count
+            and toks[j + 1][0] == _K_STR
+            and not script[toks[j][2] : toks[j + 1][1]].strip()
+        ):
+            j += 1
+        if j > idx:
+            out.append(script[last:s])
+            out.append('"' + "".join(script[a + 1 : b - 1] for _, a, b in toks[idx : j + 1]) + '"')
+            last = toks[j][2]
+            changed = True
+        idx = j + 1
+    if not changed:
+        return None
+    out.append(script[last:])
+    return "".join(out)
 
 
 def _awk_parse(args: List[str]) -> tuple:
@@ -2080,6 +2532,11 @@ def _awk_parse(args: List[str]) -> tuple:
         # real awk, but a program text there should not slip through.
         scripts.append(tok)
         break
+    # Later operands of the form NAME=VALUE are assignments awk makes before
+    # reading the next file (``awk '{print > p}' p=/inet/tcp/0/h/80``).
+    for tok in args[i + 1 :]:
+        if _AWK_OPERAND_ASSIGN.match(tok):
+            assigns.append(tok)
     return scripts, assigns, stdin_program
 
 
@@ -2111,6 +2568,7 @@ def _check_awk(
             elif tok.startswith("<<"):
                 need_full = True
     cmd_vars = set()
+    inet_vars = set()
     assign_texts: List[str] = []
     for value in assigns:
         name, sep, text = value.partition("=")
@@ -2120,16 +2578,22 @@ def _check_awk(
         assign_texts.append(text)
         assign_texts.extend(_continuation_scripts(text))
         for candidate in (text, *_continuation_scripts(text)):
-            if candidate and (_SPAWN_TOOL.search(candidate) or "/inet/" in candidate):
+            if candidate and (_SPAWN_TOOL.search(candidate) or _has_inet(candidate)):
                 cmd_vars.add(name)
+                if _has_inet(candidate):
+                    inet_vars.add(name)
                 break
     if _continuation_hides_a_tool(*assigns, *scripts):
         return f"awk: {_CONTINUATION_CAUSE}"
     scan_scripts = list(scripts)
     for script in scripts:
         scan_scripts.extend(_continuation_scripts(script))
+    for script in list(scan_scripts):
+        joined = _awk_join_adjacent_strings(script)
+        if joined is not None:
+            scan_scripts.append(joined)
     for script in scan_scripts:
-        if _awk_network_pipe(script, cmd_vars):
+        if _awk_network_pipe(script, cmd_vars, frozenset(inet_vars)):
             return "awk"
         if "sprintf" in script and "|" in script and _SPAWN_TOOL.search(script):
             # ``print | sprintf("%s x", "curl")``: a built command. Only a pipe runs
@@ -2316,9 +2780,11 @@ def _scan_pipelines(
         return None
 
     hit = scan(_split_pipelines(text, comments=True))
-    if hit or "#" not in text:
+    if hit or ("#" not in text and "<<" not in text):
         return hit
-    return scan(_split_pipelines(text, comments=False))
+    # Plain reading: no comments and no heredoc parsing (a misread ``#`` or
+    # ``<<`` must not hide the following command).
+    return scan(_split_pipelines(text, comments=False, heredocs=False))
 
 
 # These tools run code, message someone, spawn another agent, or schedule

@@ -186,8 +186,10 @@ def test_no_user_facing_sandbox_wording_in_ui_and_prompt():
 
 def test_readme_names_the_evasions_the_guard_misses():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    for needle in ("${IFS}", "brace expansion", "$'\\x63url'", "globs", "base64", "variable", "script"):
+    for needle in ("${IFS}", "brace expansion", "globs", "base64", "variable", "script"):
         assert needle in readme, f"README does not mention {needle!r}"
+    # Round 14: ANSI-C quoting is decoded now; the README says so.
+    assert "ANSI-C quoting (`$'curl'`, `$'\\x63url'`) is decoded" in readme
 
 
 def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
@@ -217,7 +219,7 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "-f FILE",
         "importlib.import_module",
         "131,072 characters",
-        "0.89 s through the watchdog",
+        "1.03 s through the watchdog",
         "array element",
         "ENVIRON",
         "ARGV",
@@ -235,7 +237,7 @@ def test_readme_and_plugin_yaml_state_the_same_cap_and_measured_worst_case():
     plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
     for text in (readme, plugin):
         assert "131,072 characters" in text and "blocked with a message instead of analyzed" in text
-        assert "0.89 s through the watchdog" in text and "318 shapes" in text
+        assert "1.03 s through the watchdog" in text and "339 shapes" in text
         assert "kills that process after 2 seconds" in text
         assert "0.3 seconds" not in text and "84 shapes" not in text
         assert "Every path is linear" not in text
@@ -271,4 +273,5 @@ def test_docs_describe_the_continuation_and_escape_scans_and_their_over_block():
     assert "python does not join U+2028" in readme
     assert "it's here" in readme and "cu%sl x" in readme
     assert "$(echo x)#" in readme and "d = c" in readme
-    assert "unconfirmed" in readme
+    assert "checked statically, not executed" in readme
+    assert "checked statically, not executed" in plugin
