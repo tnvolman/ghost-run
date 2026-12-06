@@ -102,7 +102,9 @@ def test_the_public_check_reads_an_argv_list():
 def test_a_host_that_cannot_start_the_worker_blocks_every_command_and_says_why(
     demo_project, monkeypatch
 ):
-    # A packaged build whose ``sys.executable`` is not a usable Python fails closed.
+    # A packaged build whose resolved interpreter is not a usable Python fails closed.
+    # The worker path is captured at import as ``_WORKER_EXECUTABLE``.
+    monkeypatch.setattr(network, "_WORKER_EXECUTABLE", "")
     monkeypatch.setattr(network.sys, "executable", "")
     monkeypatch.setattr(network, "_WATCHDOG_SECONDS", 0.5)
     turn_on(demo_project)
@@ -177,9 +179,17 @@ def test_the_middleware_blocks_when_analysis_runs_out_of_time(demo_project, slow
 def test_the_budget_is_two_seconds_and_the_worker_runs_frozen_source():
     assert network._WATCHDOG_SECONDS == 2.0
     argv = network._worker_command()
-    assert argv[:4] == [sys.executable, "-I", "-S", "-c"]
+    assert argv[:4] == [os.path.realpath(sys.executable), "-I", "-S", "-c"]
+    assert network._WORKER_EXECUTABLE == os.path.realpath(sys.executable)
     assert "frozen:network.py" in argv[4] and "network_text_match" in argv[4]
     assert b"def network_text_match" in network._FROZEN_SOURCE
+
+
+def test_an_empty_frozen_source_blocks_as_a_guard_error(monkeypatch):
+    """N66: an empty or unreadable snapshot must fail closed, not skip the guard."""
+    monkeypatch.setattr(network, "_FROZEN_SOURCE", b"")
+    reason = network.network_command_reason("echo ok")
+    assert reason is not None and "guard-error" in reason
 
 
 @pytest.mark.parametrize("bad", [b"curl x", 7, None, {"c": "curl x"}, ["curl", 1]])

@@ -9,6 +9,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_plugin_yaml_parses_as_valid_yaml():
+    """N60: the manifest must load as YAML, not only as raw text."""
+    yaml = __import__("pytest").importorskip("yaml")
+    data = yaml.safe_load((ROOT / "plugin.yaml").read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    assert data.get("name") == "ghost-run"
+    issues = data.get("known_issues") or data.get("knownIssues")
+    assert isinstance(issues, list) and issues
+
+
 def _plugin_module():
     spec = importlib.util.spec_from_file_location(
         "ghost_run_plugin_entry", ROOT / "__init__.py"
@@ -260,3 +270,5 @@ def test_docs_describe_the_continuation_and_escape_scans_and_their_over_block():
         assert "\\uHHHH" in text or "uHHHH" in text
     assert "python does not join U+2028" in readme
     assert "it's here" in readme and "cu%sl x" in readme
+    assert "$(echo x)#" in readme and "d = c" in readme
+    assert "unconfirmed" in readme

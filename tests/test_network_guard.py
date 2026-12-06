@@ -2435,6 +2435,142 @@ def test_a_continuation_plus_a_tool_name_is_blocked_even_without_a_spawn_call():
     assert network_command_reason(command) is not None
 
 
+# Governor B-R12b-1: a ``#`` glued after $(...), backticks, $((...)), <(...),
+# >(...) or an escaped space is not a comment in bash, so the command after
+# ``;`` / ``|`` / ``&&`` still runs. Decide the comment from the raw text.
+B_R12B1_BLOCKED = [
+    "echo $(echo x)#; curl --version",
+    "echo `echo x`#; curl --version",
+    "echo $((1+1))#; curl --version",
+    "x=$(echo a)#; curl --version; echo",
+    "cat <(echo x)#; curl --version",
+    "echo x >(cat)#; curl --version",
+    "echo a\\ #; curl --version",
+    "echo a\\\t#; curl --version",
+    "ls \\ #|curl --version",
+    'echo "a" \\ #&& curl --version',
+    "bash -c 'echo a\\ #; curl --version'",
+    "bash -c 'echo $(echo x)#; curl --version'",
+    "echo 'echo $(echo x)#; curl --version' | bash",
+    "echo a\\ #b; curl x",
+    "echo a\\\t#b; curl x",
+    "ls a\\ #x && wget x",
+    "ls\t# it's here\ncurl x",
+    "echo x\\ #y; curl http://x",
+    "echo ${x:- #y}; curl http://x",
+    "echo ${x:- #y}; curl x",
+    'echo $(echo "a")#; curl x',
+    'echo "$(echo x)#"; curl x',
+    'echo $(echo "#")#; curl x',
+    "echo `echo x`#; curl http://x",
+
+]
+
+
+@pytest.mark.parametrize("command", B_R12B1_BLOCKED)
+def test_a_hash_glued_to_a_word_does_not_hide_the_next_command(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+# Governor: F2 awk fail-closed-off is not equivalent; pin the alias-after-join
+# form, and a print-only form that only the fail-closed backstop catches.
+def test_awk_fail_closed_blocks_a_joined_tool_copied_into_another_variable():
+    command = "awk 'BEGIN{c = \"cu" + _NL + "rl --version\"; d = c; print 1 | d;}'"
+    assert network_command_reason(command) is not None
+
+
+def test_awk_fail_closed_blocks_a_continuation_plus_a_tool_in_a_print_string():
+    command = "awk 'BEGIN{print \"cu" + _NL + "rl --version\"}'"
+    assert network_command_reason(command) is not None
+
+
+# Nit: simple awk variable aliasing (no continuation).
+AWK_ALIAS_BLOCKED = [
+    "awk 'BEGIN{c = \"curl --version\"; d = c; print 1 | d}'",
+    "awk -v c='curl --version' 'BEGIN{d=c; print 1 | d}'",
+    "awk 'BEGIN{c = \"curl --version\"; d = c; d | getline}'",
+]
+
+
+@pytest.mark.parametrize("command", AWK_ALIAS_BLOCKED)
+def test_awk_variable_aliasing_does_not_hide_a_piped_tool(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+# Nit: printf precision and * width.
+PRINTF_WIDTH_BLOCKED = [
+    "printf '%.2s%s' cuxx 'rl --version' | bash",
+    "printf '%*s%s' 2 cu 'rl --version' | bash",
+    "printf '%.*s%s' 2 cuxx 'rl --version' | bash",
+    "printf '%.3sl x' curXXX | sh",
+    "printf '%*sl x' 0 cur | sh",
+    "printf '%c%c%c%c x' cat url rat lol | sh",
+    "printf '%-s%s' cu 'rl x' | sh",
+    "printf '%1s%s' cu 'rl x' | sh",
+    "printf '%b' '\\u63url x' | sh",
+    "printf '%scurl http://x' | sh",
+    "printf 'cu%srl http://x' | sh",
+    "printf '%s%s' cu 'rl http://x' | sh",
+    "printf '%s\n' 'curl http://x' 'echo hi' | sh",
+]
+
+
+@pytest.mark.parametrize("command", PRINTF_WIDTH_BLOCKED)
+def test_printf_precision_and_star_width_do_not_hide_a_tool(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+def test_printf_expander_treats_a_missing_arg_as_empty_and_reuses_the_format():
+    assert network._printf_expanded(["%scurl http://x"]) == "curl http://x"
+    assert network._printf_expanded(["cu%srl http://x"]) == "curl http://x"
+    assert network._printf_expanded(["%.2s%s", "cuxx", "rl x"]) == "curl x"
+    assert network._printf_expanded(["%s%s", "cu"]) == "cu"
+    assert network._printf_expanded(["%s", "curl x", "echo hi"]) == "curl xecho hi"
+
+
+def test_the_comment_reading_itself_keeps_a_command_after_an_escaped_space_hash():
+    """The first (comment) reading must not drop `; curl` after `a\\ #`.
+
+    The no-comment union is a backstop for cases like ``${x:- #y}``; an
+    escaped space is not a comment in bash, so the comment reading should
+    already keep the following command.
+    """
+    stages = network._split_pipelines("echo a\\ #b; curl x", comments=True)
+    flat = " ".join(s for pipe in stages for s in pipe)
+    assert "curl" in flat
+
+
+def test_a_fail_closed_continuation_block_names_the_cause_not_the_command():
+    command = "python3 -c 'print(\"cu" + _NL + "rl --version\")'"
+    reason = network_command_reason(command)
+    assert reason is not None
+    assert "line continuation plus tool name" in reason
+    assert "print(" not in reason and "rl --version" not in reason
+
+
+def test_git_c_alias_joins_a_line_continuation_in_the_value():
+    command = "git -c alias.x='!cu" + _NL + "rl --version' x"
+    assert network_command_reason(command) is not None
+
+
+N62_HEREDOC_BLOCKED = [
+    "cat <<EOF\nit's\nEOF\ncurl x",
+    "cat > notes.md <<'EOF'\nDon't forget\nEOF\ncurl http://x",
+    "cat <<-EOF\n\tit's\n\tEOF\ncurl x",
+    "cat <<EOF\nsay \"hi\nEOF\nwget x",
+]
+
+
+@pytest.mark.parametrize("command", N62_HEREDOC_BLOCKED)
+def test_a_quote_in_a_heredoc_body_does_not_hide_the_next_command(command: str):
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+def test_a_quote_in_a_heredoc_body_does_not_block_a_benign_follow_on():
+    assert network_command_reason("cat <<EOF\nit's fine\nEOF\necho hi") is None
+
+
+
 def test_a_long_from_import_list_still_finds_the_spawn():
     # Governor: a 4 KB cap on the import tail is not equivalent; the name after it was missed.
     names = "PIPE, " * 700
@@ -2528,6 +2664,11 @@ N57_BLOCKED = [
     "git -c alias.x='!curl x' x",
     "git --config=alias.x='!curl x' x",
     'gawk \'BEGIN{getline l < "/inet/tcp/0/h/80"}\'',
+    'gawk \'BEGIN{print 1 > "/inet/tcp/0/h/80"}\'',
+    'gawk \'BEGIN{print 1 >> "/inet/tcp/0/h/80"}\'',
+    "git -c core.sshCommand='ssh' status",
+    "git -c url.https://github.com/.insteadOf=gh: status",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!curl x' git x",
 ]
 N57_ALLOWED = [
     "printf 'cu%sl x' r",  # not piped to a shell

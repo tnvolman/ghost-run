@@ -101,6 +101,26 @@ def test_block_messages_do_not_echo_user_paths(demo_project: Path, tmp_path: Pat
     assert str(outside) not in blocked["message"]
 
 
+
+def test_a_workdir_outside_the_folder_is_blocked_without_echoing_the_path(
+    demo_project: Path, tmp_path: Path
+):
+    """N66: hooks.py workdir block does not echo the path."""
+    from ghost_run.hooks import on_pre_tool_call
+    from ghost_run.commands import turn_on
+
+    turn_on(demo_project)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    blocked = on_pre_tool_call(
+        tool_name="terminal",
+        args={"command": "echo ok", "workdir": str(outside)},
+    )
+    assert blocked and blocked["action"] == "block"
+    assert "blocked workdir outside working folder" in blocked["message"]
+    assert str(outside) not in blocked["message"]
+
+
 def test_remap_rejects_embedded_nul(demo_project: Path):
     turn_on(demo_project)
     state = get_state()

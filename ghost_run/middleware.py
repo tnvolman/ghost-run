@@ -48,8 +48,17 @@ def _tool_call_id(kwargs: Dict[str, Any]) -> str:
 
 
 def _queue_block(message: str, tool_call_id: str) -> None:
-    """Record a block for this call only. The matching pre_tool_call pops it."""
+    """Record a block for this call only. The matching pre_tool_call pops it.
+
+    A short call id is appended so concurrent blocks stay distinguishable
+    without repeating a user path.
+    """
+    if tool_call_id and _CALL_ID_MARK.fullmatch(tool_call_id):
+        message = f"{message} [call {tool_call_id}]"
     set_pending_block(message, tool_call_id)
+
+
+_CALL_ID_MARK = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def _remap_header_path(raw: str, real_root, ghost_root) -> tuple[Optional[str], Optional[str]]:
