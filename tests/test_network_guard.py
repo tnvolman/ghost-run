@@ -2770,6 +2770,9 @@ def test_arithmetic_shifts_and_here_strings_do_not_hide_later_lines(command: str
         # line is read as shell text, so that can only over-block.
         ("echo $((1<<2))", [9]),
         ("echo ${x#<<EOF}", [9]),
+        # "${x" immediately before << (no "#"): a mutant that excludes this
+        # prefix must not pass; it is the same over-read N74 relies on.
+        ("echo ${x<<EOF}", [8]),
     ],
 )
 def test_heredoc_start_skips_here_strings_only(command: str, expected):
@@ -3231,7 +3234,7 @@ def test_round15_benign_shapes_still_pass(command: str):
 @pytest.mark.parametrize(
     "command",
     [c for c in N74_BLOCKED + N76_BLOCKED + LOCALE_STRING_BLOCKED + HERE_STRING_BLOCKED + F_R15_BLOCKED
-     if "gawk" not in c and "sudo" not in c],
+     if "gawk" not in c and "sudo" not in c and "su " not in c and "runuser" not in c],
 )
 def test_round15_repros_really_run_a_tool_under_real_bash(command: str, stub_path: str):
     """The oracle: a repro that ends in a tool really runs it (so blocking it is not a guess).
@@ -3346,3 +3349,42 @@ def test_printf_skeletons_include_the_text_before_each_conversion():
     assert network._printf_skeletons("%sx") == ["x"]  # no empty reading
     assert len(network._printf_skeletons("x%s" * 100)) <= 17
     assert network_command_reason("printf '%s %d\\n' a 3 | sh") is None
+
+def test_round15_a_here_string_into_a_bare_shell_wrapper_is_blocked():
+    """Kill 'here-string bare-shell reader off': su/runuser are shells with no
+    named shell token, so the named-reader set does not catch them."""
+    for command in (
+        "su <<< 'curl http://x'",
+        "su - <<< 'curl http://x'",
+        "runuser <<< 'curl http://x'",
+    ):
+        assert network_command_reason(command) is not None, command
+    for command in ("su <<< 'echo hi'", "runuser <<< 'echo hi'", "su - <<< 'ls'"):
+        assert network_command_reason(command) is None, command
+
+
+def test_round15_a_here_string_into_awk_stdin_in_a_group_is_blocked():
+    """Kill 'here-string awk stdin off': the here-string sits on the group,
+    so _check_awk never sees a <<< token in awk's own args."""
+    blocked = "{ awk -f -; } <<< 'BEGIN{system(\"curl http://x\")}'"
+    benign = "{ awk -f -; } <<< 'BEGIN{print 1}'"
+    assert network_command_reason(blocked) is not None
+    assert network_command_reason(benign) is None
+
+
+def test_round15_an_awk_operand_assignment_feeds_the_program():
+    """Kill 'awk operand assign off': a later NAME=VALUE operand is an awk
+    assignment, not a file, and can name the tool the program runs."""
+    for command in (
+        "awk 'BEGIN{system(c)}' c=curl",
+        "awk '{print 1 | c}' c=curl",
+        "awk 'BEGIN{c | getline}' c=curl",
+        "gawk 'BEGIN{print 1 |& s}' s=curl",
+    ):
+        assert network_command_reason(command) is not None, command
+    for command in (
+        "awk 'BEGIN{system(c)}' c=ls",
+        "awk 'BEGIN{print 1 | c}' c=sort",
+        "awk '{print $1}' c=hello f",
+    ):
+        assert network_command_reason(command) is None, command

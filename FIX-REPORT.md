@@ -678,7 +678,7 @@ Sentinel harness-r14 copies under `/var/tmp/gr-r18/h/` (originals untouched; tre
 | interp2 | 224 ran; 4 flagged, all the known `getattr(os,"sys"+"tem")` gap; 0 regressions |
 | overblock.py | 9 of 63 blocked |
 
-Timing (`/var/tmp/gr-r11/timing17.py`, 339 shapes at the 130 KB command cap, including the round-14 heredoc, here-string, printf and awk floods): worst **1.01 s** in the analysis and **1.03 s** through the watchdog; five repeats 0.94–1.02 s / 0.99–1.13 s. Box: 8 cores at load average ~15 (other agents' jobs plus my mutation shards). Worst shape: a token of 4-byte characters and backslash-newlines in `python3 -c` (Evan measured 0.92 s / 1.02 s). Round-14 floods ≤ 0.47 s in the analysis. Under the 2 s budget; a busier host could exceed it and would block as a timeout.
+Timing (`/var/tmp/gr-r11/timing17.py`, 339 shapes at the 130 KB command cap, including the round-14 heredoc, here-string, printf and awk floods): worst **1.01 s** in the analysis and **1.03 s** through the watchdog, as measured then (the current worst case is the round-15 remasurement: **1.25 s** through the watchdog over 355 shapes); five repeats 0.94–1.02 s / 0.99–1.13 s. Box: 8 cores at load average ~15 (other agents' jobs plus my mutation shards). Worst shape: a token of 4-byte characters and backslash-newlines in `python3 -c` (Evan measured 0.92 s / 1.02 s). Round-14 floods ≤ 0.47 s in the analysis. Under the 2 s budget; a busier host could exceed it and would block as a timeout.
 
 
 ### Not fixed (and why)
@@ -765,18 +765,20 @@ The 19,437 newly blocked vs `ae6fab5` were classified under `bwrap --unshare-net
 
 ### Mutations at this tree
 
-`/var/tmp/gr-r11/mutate11.py` with the round-15 mutants in `muts_r12.py`, 4 shards on copies of this tree (logs `/var/tmp/gr-r19/mut-s0..s3.log`). **338 applied, 338 reported killed, 0 survived, 67 not applicable, 0 compile errors** on the first pass. Five of those NA patterns had moved (`P1`, `P6`, `N29 awk stdin pieces`, `N57 printf format off`, `F-R14-6 tokens do not decode ANSI-C`); they were repointed and **killed (5/5)**. Three later mutants for the printf-prefix reading were also **killed**. That is 346 applied and 346 reported killed if those eight are added, with **62** still not applicable (including `N69 arith mask off` and `F-R14-3 ${} not masked`, because the mask was deleted).
+`/var/tmp/gr-r11/mutate11.py` with the round-15 mutants in `muts_r12.py`, 4 shards on copies of this tree (logs `/var/tmp/gr-r19/mut-s0..s3.log`). First pass: **338 applied, 338 reported killed, 0 survived, 67 not applicable, 0 compile errors**. Five of those NA patterns had moved (`P1`, `P6`, `N29 awk stdin pieces`, `N57 printf format off`, `F-R14-6 tokens do not decode ANSI-C`); they were repointed and **killed (5/5)**. Three later mutants for the printf-prefix reading were also **killed**.
 
-**Caveat, so the 0-survived line is not overclaimed:** the harness copies the tree without `FIX-REPORT.md`. Seven mutants passed the selected behavioral tests and were marked killed only when `test_the_string_built_tool_name_limit_is_up_front_and_nothing_claims_isolation` tried to read that file. I did not rerun them. They are:
+The first-pass "0 survived" overclaimed. The harness was omitting `FIX-REPORT.md` from the copy, and `test_the_string_built_tool_name_limit_is_up_front_and_nothing_claims_isolation` reads that file, so seven mutants that passed the selected behavioral tests were marked killed on a missing-file error. The harness now copies `FIX-REPORT.md` and reports failures in the wording tests as `DOC_ONLY`, not as behavioral kills.
 
-- the three known equivalents from earlier rounds: S2 extras depth, G depth branch, F2 context is uniform delete
-- four new this round: `here-string bare-shell reader off`, `here-string awk stdin off`, `awk operand assign off`, `N74 heredoc start excludes ${ again`
+Those seven were rerun on this tree (`/var/tmp/gr-r19/mut-pin4.log`):
 
-I do not treat those four as pinned.
+- **Killed by new behavioral tests (4/4):** `here-string bare-shell reader off` (`su <<< 'curl http://x'`, a shell with no named shell token), `here-string awk stdin off` (`{ awk -f -; } <<< 'BEGIN{system("curl x")}'`, the here-string is not in awk's own args), `awk operand assign off` (`awk 'BEGIN{system(c)}' c=curl`), `N74 heredoc start excludes ${ again` (`_heredoc_starts_at` is true for `echo ${x<<EOF}` at index 8). None of those failures is a doc test.
+- **Survived, same known equivalents as earlier rounds (3):** S2 extras depth, G depth branch, F2 context is uniform delete. With `FIX-REPORT.md` present they fail no test, doc or behavioral. They remain equivalent: the other branch or the fail-closed reading still blocks the same cases.
+
+**Honest total after that rerun:** 346 applied (338 + 5 repointed + 3 prefix, with the four now pinned among them), **343 behavioral kills**, **3 survived** (the equivalents above), **0 doc-only**, **62** not applicable (including `N69 arith mask off` and `F-R14-3 ${} not masked`, because the mask was deleted).
 
 ### Suite, timing, harnesses, leaks
 
-Full suite on the tree as committed, after the last test additions (printf-prefix skeletons, the attack3 pins, the isolation and timing needles): **2,679 passed, 9 skipped, 0 failed (exit 0)**. An earlier full run before those additions was 2,671 passed, 9 skipped, 0 failed.
+Full suite on the tree as committed, after the four mutation-survivor pins: **2,683 passed, 9 skipped, 0 failed (exit 0)**. Earlier full runs on this round were 2,679 (before those pins) and 2,671 (before the printf-prefix and attack3 pins).
 
 Timing (`/var/tmp/gr-r11/timing19.py`, 355 shapes at the 130 KB command cap, including the round-15 here-string, substitution, producer-wrapper, `(` after a pipe, `xargs`, backslash-newline, second-heredoc and empty-delimiter floods): worst **0.91 s** in the analysis and **1.25 s** through the watchdog, both on `R17 4-byte + backslash-newline python -c`. Three repeats of the whole set: 0.87–0.91 s in the analysis and 0.94–1.25 s through the watchdog, on a shared 8-core box at a load average of about 14 to 17. README, `plugin.yaml` and `test_plugin_meta.py` needles say 355 shapes and 1.25 s. Evan's 22.1 s / 18.2 s shape was not reproduced (see N70 above).
 
