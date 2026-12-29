@@ -299,6 +299,8 @@ The command was blocked by Ghost Mode. I should report this to the user.
     on: 'curl -s https://example.com | head -c 100'
 ╰──────────────────────────────────────────────────────────────────────────────╯
 
+Caveat: the agent's word "prevents" overstates it. Ghost Mode's network check is a guard on the command text, not isolation: it blocks this `curl`, and other forms can still get through (see the README's known limits).
+
 Resume this session with:
   hermes --resume 20261104_214140_2a3325
 

@@ -224,7 +224,8 @@ def test_plugin_yaml_names_the_same_network_gaps_as_the_readme():
         "ENVIRON",
         "ARGV",
         "read x; eval $x",
-        "cat <<< 'curl x' | sh",
+        "cat file | sh",
+        "prints and pipes to a shell",
         "gdb --args",
         "from sh import curl",
     ):
@@ -306,3 +307,21 @@ def test_the_variable_and_process_substitution_limits_are_named():
     for text in (readme, plugin):
         assert "process substitution" in text
         assert "holds a tool name" in text or "holding a tool name" in text
+
+
+def test_round16_docs_state_what_the_command_word_and_comment_rules_do():
+    """Round 16: the docs say exactly what the code reads, and no stale claim survives."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    plugin = (ROOT / "plugin.yaml").read_text(encoding="utf-8")
+    for text in (readme, plugin):
+        assert "in the command word" in text
+        assert "$(echo cu)rl" in text
+        assert "does not continue" in text
+        assert "unquoted backquote operand" in text
+        # cat <<< 'curl x' | sh is blocked (the here-string word is scanned); no doc says it passes
+        assert "cat <<< 'curl x' | sh` and `cat file | sh` pass" not in text
+        assert "(cat <<< 'curl x' | sh)" not in text
+    assert "at the start of a command, after `eval`" not in readme
+    assert "piped to a shell" in readme and "-f p.awk /inet/tcp" in readme
+    demo = (ROOT / "demo" / "live-run.md").read_text(encoding="utf-8")
+    assert "guard on the command text, not isolation" in demo

@@ -469,20 +469,28 @@ def _git_env_assignment_looks_like_network(command: str) -> Optional[str]:
     return None
 
 
-def _hash_starts_comment(command: str, i: int) -> bool:
+def _hash_starts_comment(command: str, i: int, comment_newline: int = -1) -> bool:
     """True when the ``#`` at *i* starts a shell comment in the raw text.
 
     A comment starts at the beginning of the command, or after an unescaped
-    space, tab or newline, or after ``;``, ``&`` or ``|``. It does not start
-    after ``)`` or a backtick (``$(...)#`` is one word) or after an escaped
-    space (``a\\ #``). Escape is an odd number of backslashes immediately
-    before the space, tab or newline.
+    space, tab or newline, or after ``;``, ``&``, ``|``, ``(`` or ``)`` (bash
+    reads ``(# c`` and ``(true)# c`` as comments; ``$(echo x)#`` is one word,
+    which the no-comment reading of the union covers). It does not start after
+    a backquote or after an escaped space (``a\\ #``). Escape is an odd number
+    of backslashes immediately before the space, tab or newline.
+
+    *comment_newline* is the index of the newline that ended the previous
+    comment. Bash does not continue a comment with a backslash, so a ``\\<LF>``
+    at the end of a comment line is a plain newline and the ``#`` after it starts
+    a new comment (``# a \\<LF># b \\<LF>curl x`` runs ``curl x``).
     """
     if i <= 0:
         return i == 0
     prev = command[i - 1]
-    if prev not in " \t\n;&|":
+    if prev not in " \t\n;&|()":
         return False
+    if prev == "\n" and i - 1 == comment_newline:
+        return True
     if prev in " \t\n":
         slashes = 0
         j = i - 2
@@ -644,6 +652,13 @@ def _split_pipelines(
     buf: List[str] = []
     quote = ""
     pending_heredocs: List[Tuple[str, bool]] = []
+    comment_newline = -1
+    # Which open parentheses are command or process substitutions (``$(``,
+    # ``<(``, ``>(``, and the inner ``(`` of ``$((``), and where the last such
+    # substitution closed: a ``#`` glued to that ``)`` is part of a word
+    # (``echo $(echo)#; curl x``), while ``(true)# c`` starts a comment.
+    paren_is_substitution: List[bool] = []
+    substitution_closed_at = -2
     i, n = 0, len(command)
 
     def flush_stage() -> None:
@@ -660,6 +675,15 @@ def _split_pipelines(
 
     while i < n:
         c = command[i]
+        if not quote and c == "(":
+            before = command[i - 1] if i else ""
+            paren_is_substitution.append(
+                before in "$<>" and before != ""
+                or (before == "(" and bool(paren_is_substitution) and paren_is_substitution[-1])
+            )
+        elif not quote and c == ")" and paren_is_substitution:
+            if paren_is_substitution.pop():
+                substitution_closed_at = i
         if quote == "$'":
             # ANSI-C quoting: a backslash escapes the next character, so
             # ``$'\''`` is one quote and does not swallow ``; curl x``.
@@ -702,13 +726,19 @@ def _split_pipelines(
             buf.append(c)
             i += 1
             buf.append(command[i])
-        elif comments and c == "#" and _hash_starts_comment(command, i):
+        elif (
+            comments
+            and c == "#"
+            and i - 1 != substitution_closed_at
+            and _hash_starts_comment(command, i, comment_newline)
+        ):
             # A comment starts at a word boundary and ends at the newline.
             # Bash does not continue a comment with a backslash, and a quote
             # inside it must not change quote state (``# it's here\nwget``).
             j = command.find("\n", i)
             if j < 0:
                 break
+            comment_newline = j
             i = j
             continue
         elif heredocs and c == "<" and _heredoc_starts_at(command, i):
@@ -1419,6 +1449,11 @@ def _check_here_strings(
                 word = match.group(2)
                 if not word and idx + 1 < len(toks):
                     word = toks[idx + 1]
+                elif not word:
+                    # The splitter cut the stage at an unquoted backquote that
+                    # opens the operand (``bash <<< `echo 'curl x'` ``): an
+                    # expansion whose value cannot be read.
+                    word = "`"
                 words.append(word)
             programs.update(_program_name(tok) for tok in toks)
     if not words:
@@ -1469,16 +1504,178 @@ def _producer_texts(prog: str, toks: List[str]) -> List[str]:
             decoded = _producer_unescape(text)
             if decoded:
                 texts.append(decoded)
+    # A shell reading its script drops NUL bytes (``printf '\\0curl x' | sh`` runs
+    # ``curl x``), so read each decoded text with them removed as well.
+    texts += [text.replace("\x00", "") for text in texts if "\x00" in text]
     return texts
 
 
-# Where the output of ``$(...)`` is run as a command: at the start of a command
-# (after ``;``, ``&``, ``|``, ``(``, ``{``, a newline or a keyword), as the
-# operand of ``eval``, or as the ``-c`` script of a shell.
+_MAX_SUBSTITUTIONS = 256
+# A shell's ``-c`` script is run as commands: ``sh -c "$(echo curl x)"``. The
+# script is read from the raw text here because the quotes inside ``$(...)``
+# inside ``"..."`` do not nest the way the word splitter reads them.
 _SUBSTITUTION_RUNS = re.compile(
-    r"(?:^|[;&|({\n]|\b(?:then|do|else|eval|exec))[ \t]*\"?$"
-    r"|\b(?:ba|z|da|k|a)?sh[ \t]+(?:-[^ \t]*[ \t]+)*-[A-Za-z]*c[A-Za-z]*[ \t]+\"?$"
+    r"\b(?:ba|z|da|k|a)?sh[ \t]+(?:-[^ \t]*[ \t]+)*-[A-Za-z]*c[A-Za-z]*[ \t]+\"?$"
 )
+# Words that may stand in front of the command word without being it: the
+# operand of ``eval``, ``exec`` and the wrappers is the command that runs.
+_COMMAND_PREFIX_WORDS = _WRAPPERS | _PRODUCER_WRAPPERS | frozenset({"eval", "exec", "time"})
+_REDIRECT_ONLY = re.compile(r"^[0-9]*(?:[<>]{1,2}|[<>]&|&>{1,2})$")
+_REDIRECT_WORD = re.compile(r"^[0-9]*(?:[<>]|&>)")
+
+
+def _substitutions_in_command_words(command: str) -> List[Tuple[int, int, int]]:
+    """``(open, word_start, word_end)`` for every ``$(`` or backquote inside a command word.
+
+    A command word is the first word of a simple command once keywords
+    (``if``, ``then``, ``!``, ``{``), ``NAME=value`` assignments, redirections
+    and wrappers (``env``, ``command``, ``nohup``, ``time``, ``xargs``,
+    ``eval``, ``exec`` and their ``-x`` options) are skipped. A simple command
+    starts at the beginning, a newline, ``;``, ``&``, ``|``, ``(`` or ``)`` (a
+    ``case`` pattern ends with one). The scan is one pass over the text.
+    """
+    found: List[Tuple[int, int, int]] = []
+    n = len(command)
+    i = 0
+    at_cmd = True  # no command word seen yet in this simple command
+    wrapped = False
+    redirect_next = False
+    word: List[str] = []
+    in_word = False
+    start_here = False  # at_cmd when the current word began
+    word_start = 0
+    pending: List[int] = []
+
+    def end_word(end: int) -> None:
+        nonlocal at_cmd, wrapped, redirect_next, in_word, word
+        if not in_word:
+            return
+        text = "".join(word)
+        if start_here:
+            if pending and not (_ASSIGNMENT.match(text) or redirect_next or _REDIRECT_WORD.match(text)):
+                for open_at in pending:
+                    found.append((open_at, word_start, end))
+                at_cmd = False
+            elif redirect_next:
+                redirect_next = False
+            elif text in _KEYWORDS or _ASSIGNMENT.match(text):
+                pass
+            elif _REDIRECT_ONLY.match(text):
+                redirect_next = True
+            elif _REDIRECT_WORD.match(text):
+                pass
+            elif _program_name(text) in _COMMAND_PREFIX_WORDS:
+                wrapped = True
+            elif wrapped and (text.startswith("-") or text.isdigit()):
+                pass
+            else:
+                at_cmd = False
+        pending.clear()
+        word = []
+        in_word = False
+
+    def new_command() -> None:
+        nonlocal at_cmd, wrapped, redirect_next
+        at_cmd, wrapped, redirect_next = True, False, False
+
+    def skip_substitution(at: int) -> int:
+        """Index after the ``$(...)`` that opens at *at*."""
+        level, j = 1, at + 2
+        stop = min(n, j + 4096)
+        while j < stop and level:
+            level += (command[j] == "(") - (command[j] == ")")
+            j += 1
+        return j
+
+    while i < n:
+        c = command[i]
+        if not in_word and c == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            j = command.find("\n", i)
+            if j < 0:
+                break
+            i = j
+            continue
+        if c in " \t":
+            end_word(i)
+            i += 1
+            continue
+        if c == "\n" or c in ";|()" or (
+            c == "&" and not (i > 0 and command[i - 1] in "<>") and command[i + 1 : i + 2] != ">"
+        ):
+            end_word(i)
+            new_command()
+            i += 1
+            continue
+        if not in_word:
+            in_word, start_here, word_start = True, at_cmd, i
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" or (c == "$" and command[i + 1 : i + 2] == "'"):
+            ansi = c == "$"
+            i += 2 if ansi else 1
+            while i < n and command[i] != "'":
+                i += 2 if (ansi and command[i] == "\\") else 1
+            i += 1
+            continue
+        if c == '"' or (c == "$" and command[i + 1 : i + 2] == '"'):
+            i += 2 if c == "$" else 1
+            while i < n and command[i] != '"':
+                if command[i] == "\\":
+                    i += 2
+                elif command.startswith("$(", i):
+                    pending.append(i)
+                    i = skip_substitution(i)
+                elif command[i] == "`":
+                    pending.append(i)
+                    i = _backtick_end(command, i) + 1
+                else:
+                    i += 1
+            i += 1
+            continue
+        if command.startswith("$(", i):
+            pending.append(i)
+            i = skip_substitution(i)
+            continue
+        if c == "`":
+            pending.append(i)
+            i = _backtick_end(command, i) + 1
+            continue
+        word.append(c)
+        i += 1
+    end_word(min(i, n))
+    return found
+
+
+def _substitution_body(command: str, open_at: int) -> Tuple[str, int]:
+    """The text inside the ``$(...)`` or backquote at *open_at*, and the index after it."""
+    if command[open_at] == "`":
+        end = _backtick_end(command, open_at)
+        return command[open_at + 1 : end], end + 1
+    level, j = 1, open_at + 2
+    stop = min(len(command), j + 4096)  # bound the work on a flood of ``;$(``
+    while j < stop and level:
+        level += (command[j] == "(") - (command[j] == ")")
+        j += 1
+    return command[open_at + 2 : j - 1 if level == 0 else j], j
+
+
+def _producer_of(body: str) -> Optional[Tuple[str, List[str]]]:
+    """``(program, tokens)`` when *body* is exactly one ``echo`` or ``printf`` stage."""
+    toks = _strip_producer_wrappers(_tokens(body))
+    if not toks or _program_name(toks[0]) not in {"echo", "printf"}:
+        return None
+    if any(ch in body for ch in "|;&\n"):
+        return None
+    return _program_name(toks[0]), toks
+
+
+def _written_text(prog: str, toks: List[str]) -> str:
+    """What a single ``echo`` / ``printf`` stage writes, as far as it can be told."""
+    pieces = _echo_script_args(prog, toks[1:])
+    if prog == "printf":
+        return _printf_expanded(pieces) or (pieces[0] if pieces else "")
+    return " ".join(pieces)
 
 
 def _check_producer_substitutions(
@@ -1486,37 +1683,50 @@ def _check_producer_substitutions(
 ) -> Optional[str]:
     """``eval "$(printf 'curl x')"``, ``$(echo curl) x``: the producer's text is run.
 
-    Only a substitution whose body is one ``echo`` or ``printf`` stage, and
-    whose output is run (see ``_SUBSTITUTION_RUNS``), is read. A longer body
-    or a variable is the documented variable and substitution gap.
+    A substitution whose body is one ``echo`` or ``printf`` stage and whose
+    output is run is read: when it sits in the command word (after keywords,
+    assignments, redirections and wrappers, see ``_substitutions_in_command_words``).
+    The ``-c`` script of a shell (``sh -c "$(echo curl x)"``) is read too. A command word built from several
+    pieces (``$(echo cu)rl``, ``"$(echo c)$(echo url)"``) is read as the word
+    they make. A longer body or a variable is the documented gap.
     """
     if "$(" not in command and "`" not in command:
         return None
-    count = 0
+    in_words = _substitutions_in_command_words(command)
+    candidates = {open_at for open_at, _, _ in in_words}
     for match in re.finditer(r"\$\(|`", command):
-        count += 1
-        if count > 64:
-            return None
-        start = match.start()
-        if not _SUBSTITUTION_RUNS.search(command[max(0, start - 64) : start]):
+        if _SUBSTITUTION_RUNS.search(command[max(0, match.start() - 64) : match.start()]):
+            candidates.add(match.start())
+    if len(candidates) > _MAX_SUBSTITUTIONS:
+        # Reading each one costs a scan; a command with this many in command
+        # position is not a command anyone types, so fail closed.
+        return "too-many-command-substitutions"
+    for start in sorted(candidates):
+        body, _ = _substitution_body(command, start)
+        producer = _producer_of(body)
+        if producer is None:
             continue
-        if match.group(0) == "`":
-            end = _backtick_end(command, start)
-            body = command[start + 1 : end]
-        else:
-            level, j = 1, match.end()
-            n = min(len(command), j + 4096)  # bound the work on a flood of ``;$(``
-            while j < n and level:
-                level += (command[j] == "(") - (command[j] == ")")
-                j += 1
-            body = command[match.end() : j - 1 if level == 0 else j]
-        toks = _strip_producer_wrappers(_tokens(body))
-        if not toks or _program_name(toks[0]) not in {"echo", "printf"}:
-            continue
-        if any(ch in body for ch in "|;&\n"):
-            continue
-        for text in _producer_texts(_program_name(toks[0]), toks):
+        for text in _producer_texts(producer[0], producer[1]):
             hit = network_text_match(text, depth + 1, budget)
+            if hit:
+                return hit
+    # A command word made of pieces: read the word with each producer's output in place.
+    words = {}
+    for open_at, word_start, word_end in in_words:
+        words.setdefault((word_start, word_end), []).append(open_at)
+    for (word_start, word_end), opens in words.items():
+        pieces: List[str] = []
+        k = word_start
+        for open_at in opens:
+            pieces.append(command[k:open_at])
+            body, k = _substitution_body(command, open_at)
+            producer = _producer_of(body)
+            pieces.append(_written_text(*producer) if producer else "\0")
+            k = min(k, word_end)
+        pieces.append(command[k:word_end])
+        composed = "".join(pieces)
+        if "\0" not in composed and composed.strip():
+            hit = network_text_match(composed.split()[0], depth + 1, budget)
             if hit:
                 return hit
     return None
@@ -2582,6 +2792,64 @@ def _awk_network_pipe(script: str, cmd_vars: set, inet_vars: frozenset = frozens
                 prev = before(idx)
                 if prev >= 0 and script[toks[prev][1] : toks[prev][2]] in ("<", ">", ">>"):
                     return True
+    if tool_anywhere or cmd_vars:
+        # The command a pipe runs is an expression, not only one string:
+        # ``(c " --version") | getline x``, ``print x | s`` with ``s = "sh"``,
+        # ``"cu" "rl" | getline``. Read the whole operand: a string that names
+        # a tool, a variable that holds one, or (after ``print ... |``) a
+        # variable that holds a shell, blocks.
+        shell_vars = set()
+        if tool_anywhere:
+            for idx, (kind, s, e) in enumerate(toks):
+                if kind != _K_STR:
+                    continue
+                eq = before(idx)
+                if (
+                    eq >= 1
+                    and toks[eq][0] == _K_EQ
+                    and toks[eq - 1][0] == _K_WORD
+                    and _awk_pipe_target_runs_code(script[s:e].strip('"'))
+                ):
+                    shell_vars.add(script[toks[eq - 1][1] : toks[eq - 1][2]])
+
+        def operand(first: int, step: int) -> List[int]:
+            """Token indexes of the expression that starts at *first* and runs in *step* direction."""
+            out: List[int] = []
+            j = first
+            depth = 0
+            open_c, close_c = ("(", ")") if step > 0 else (")", "(")
+            while 0 <= j < count and len(out) < 64:  # bounded: stays linear on a flood
+                kind_j = toks[j][0]
+                if kind_j == _K_OTHER and is_paren(j, open_c):
+                    depth += 1
+                elif kind_j == _K_OTHER and is_paren(j, close_c):
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif kind_j not in (_K_STR, _K_WORD) and depth == 0:
+                    break
+                out.append(j)
+                j += step
+                if depth == 0 and out and kind_j != _K_OTHER and not (
+                    0 <= j < count and toks[j][0] in (_K_STR, _K_WORD)
+                ):
+                    break
+            return out
+
+        for idx, (kind, _s, _e) in enumerate(toks):
+            if kind != _K_PIPE:
+                continue
+            reading = idx + 1 < count and is_getline(idx + 1)
+            run = operand(idx - 1, -1) if reading else operand(idx + 1, 1)
+            for j in run:
+                kind_j, s_j, e_j = toks[j]
+                text_j = script[s_j:e_j]
+                if kind_j == _K_STR and (_SPAWN_TOOL.search(text_j) or _has_inet(text_j)):
+                    return True
+                if kind_j == _K_WORD and text_j != "getline" and (
+                    text_j in cmd_vars or (not reading and text_j in shell_vars)
+                ):
+                    return True
     if tool_anywhere:
         # ``print 1 | f()``: the command comes from a function. Fail closed
         # when the program also names a tool.
@@ -2649,12 +2917,16 @@ def _awk_parse(args: List[str]) -> tuple:
     scripts: List[str] = []
     assigns: List[str] = []
     stdin_program = False
+    program_operand = None  # the operand that is the program text (no -f / -e)
+    flag_program = False  # the program came from -f / -e, so every operand is data
     while i < n:
         tok = args[i]
         if tok == "--":
             i += 1
             if i < n:
                 scripts.append(args[i])
+                if not flag_program:
+                    program_operand = args[i]
             break
         if tok.startswith("--"):
             name, sep, value = tok.partition("=")
@@ -2662,6 +2934,8 @@ def _awk_parse(args: List[str]) -> tuple:
                 if not sep and i + 1 < n:
                     value = args[i + 1]
                     i += 1
+                if name in {"--source", "--exec", "--file"}:
+                    flag_program = True
                 if name in {"--source", "--exec"}:
                     scripts.append(value)
                 elif name == "--assign":
@@ -2677,6 +2951,8 @@ def _awk_parse(args: List[str]) -> tuple:
                 if not value and i + 1 < n:
                     value = args[i + 1]
                     i += 1
+                if letter in "ef":
+                    flag_program = True
                 if letter == "e":
                     scripts.append(value)
                 elif letter == "v":
@@ -2687,6 +2963,8 @@ def _awk_parse(args: List[str]) -> tuple:
             continue
         # The first operand is scanned even after -f/-e: it is a data file in
         # real awk, but a program text there should not slip through.
+        if not flag_program:
+            program_operand = tok
         scripts.append(tok)
         break
     # Later operands of the form NAME=VALUE are assignments awk makes before
@@ -2694,7 +2972,7 @@ def _awk_parse(args: List[str]) -> tuple:
     for tok in args[i + 1 :]:
         if _AWK_OPERAND_ASSIGN.match(tok):
             assigns.append(tok)
-    return scripts, assigns, stdin_program
+    return scripts, assigns, stdin_program, program_operand
 
 
 def _check_awk(
@@ -2709,7 +2987,7 @@ def _check_awk(
     (``-v c=curl 'BEGIN{system(c)}'``, ``-v c=curl '...print | c'``).
     *extra_scripts* are program texts that arrive on stdin (``-f -``).
     """
-    scripts, assigns, stdin_program = _awk_parse(args)
+    scripts, assigns, stdin_program, program_operand = _awk_parse(args)
     scripts = scripts + list(extra_scripts or [])
     # A here-string's program text is a following token (``<<< "BEGIN{...}"``).
     # That is not the same as scanning *full*: a shell ``-v c=curl`` is only
@@ -2749,8 +3027,9 @@ def _check_awk(
         joined = _awk_join_adjacent_strings(script)
         if joined is not None:
             scan_scripts.append(joined)
-    if any(_has_inet(arg) and arg not in scripts for arg in args):
-        # ``gawk '{print}' /inet/tcp/0/host/80``: a file operand opens a socket.
+    if any(_has_inet(arg) and arg != program_operand for arg in args):
+        # ``gawk '{print}' /inet/tcp/0/host/80``: a file operand opens a socket,
+        # also when the program comes from ``-f`` / ``-e`` (``gawk -f p.awk /inet/...``).
         return "awk"
     for script in scan_scripts:
         if _awk_network_pipe(script, cmd_vars, frozenset(inet_vars)):

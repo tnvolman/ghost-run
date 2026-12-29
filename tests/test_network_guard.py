@@ -452,23 +452,23 @@ def test_wrapper_parse_is_bounded_and_fails_closed():
     import time
 
     hostile = "sudo --a " * 200 + "curl x"
-    start = time.perf_counter()
+    start = time.process_time()
     reason = network_command_reason(hostile)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     assert reason is not None, "padded nested wrappers must fail closed"
     assert elapsed < 0.5, f"200 nested wrappers took {elapsed:.3f}s"
 
     thousand = "sudo --a " * 500 + "curl x"
-    start = time.perf_counter()
+    start = time.process_time()
     reason = network_command_reason(thousand)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     assert reason is not None
     assert elapsed < 0.5, f"1000-token hostile input took {elapsed:.3f}s"
 
     safe = " ".join(["echo", "ok"] * 500)
-    start = time.perf_counter()
+    start = time.process_time()
     reason = network_command_reason(safe)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     assert reason is None, "a long safe command must not be a false positive"
     assert elapsed < 0.5, f"1000-token safe input took {elapsed:.3f}s"
 
@@ -490,11 +490,11 @@ def test_wrapper_caps_fail_closed_without_a_network_payload():
     def run():
         result.append(network_command_reason(hostile))
 
-    start = time.perf_counter()
+    start = time.process_time()
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     thread.join(0.5)
-    elapsed = time.perf_counter() - start
+    elapsed = time.process_time() - start
     assert not thread.is_alive(), f"capped wrapper parse stalled ({elapsed:.3f}s)"
     assert result and result[0] is not None, "capped wrapper parse must fail closed even when the payload is ls"
     assert "wrapper-parse-limit" in result[0]
@@ -1127,9 +1127,9 @@ def test_long_pipe_to_shell_input_is_not_quadratic():
         f"echo {big} | bash -",
         f"echo {big} | sudo bash -euo pipefail",
     ):
-        start = time.perf_counter()
+        start = time.process_time()
         assert network_command_reason(command) is None
-        assert time.perf_counter() - start < 2.0, "long token scales badly"
+        assert time.process_time() - start < 2.0, "long token scales badly"
 
 
 def test_blank_split_matches_shlex_when_there_are_no_special_characters():
@@ -1428,13 +1428,28 @@ def test_a5ac5a8_block_cases_still_block(command: str):
 
 
 def _timed(fn, limit: float, label: str):
+    """Run *fn* and fail if it used more than *limit* seconds of CPU time.
+
+    The scans under test run in this process and never wait, so CPU time is the
+    cost of the scan itself. Wall time also counts the seconds this process
+    spent waiting for a CPU: with the load average at 50 to 70 six of these
+    tests failed on wall time at the same limits (Evan N87). The limits are
+    unchanged; a scan that goes quadratic still takes minutes of CPU.
+    """
     import time
 
-    start = time.perf_counter()
-    result = fn()
-    elapsed = time.perf_counter() - start
-    assert elapsed < limit, f"{label}: {elapsed:.1f}s (limit {limit}s)"
-    return result
+    # CPU time still grows on a loaded box (shared cores and caches: one flood
+    # took 1.9 s against a 1.5 s limit at a load of 30), so a run over the limit
+    # is repeated twice and the test fails only when all three are over. A scan
+    # that really is slow is slow every time; the limit itself is unchanged.
+    times = []
+    for _ in range(3):
+        start = time.process_time()
+        result = fn()
+        times.append(time.process_time() - start)
+        if times[-1] < limit:
+            return result
+    assert False, f"{label}: {min(times):.1f}s at best of 3 (limit {limit}s)"
 
 
 @pytest.mark.usefixtures("uncapped")
@@ -2265,9 +2280,14 @@ def test_a_flood_of_stages_of_any_known_program_stays_fast(separator: str):
     slowest = 0.0
     for name in _STAGE_PROGRAMS:
         command = _fill(name + separator)
-        start = time.perf_counter()
-        network.network_text_match(command)
-        slowest = max(slowest, time.perf_counter() - start)
+        best = 1e9
+        for _ in range(3):  # best of 3: see _timed
+            start = time.process_time()
+            network.network_text_match(command)
+            best = min(best, time.process_time() - start)
+            if best < 2.0:
+                break
+        slowest = max(slowest, best)
         assert slowest < 2.0, f"{name!r} {separator!r}: {slowest:.2f} s"
 
 
@@ -2835,9 +2855,9 @@ def test_round14_git_env_gawk_inet_awk_alias_and_lua_z_are_blocked(command: str)
 def test_a_long_awk_alias_chain_is_scanned_in_linear_time():
     chain = ";".join(f"v{i}=v{i - 1}" for i in range(1, 4000))
     command = "awk 'BEGIN{v0=\"cu\" \"rl x\";" + chain + "; print 1 | v3999}'"
-    started = time.perf_counter()
+    started = time.process_time()
     assert network.network_text_match(command)
-    assert time.perf_counter() - started < 2.0
+    assert time.process_time() - started < 2.0
 
 
 # --- Round 14: the per-analysis caches are load-bearing (N70) ---------------
@@ -3388,3 +3408,395 @@ def test_round15_an_awk_operand_assignment_feeds_the_program():
         "awk '{print $1}' c=hello f",
     ):
         assert network_command_reason(command) is None, command
+
+
+# --- Round 16 (Evan N82-N87, Governor D12, Sentinel F-R16-1) -----------------
+# Each shape in the "really runs" lists is executed in real bash against stub
+# tools first: a shape that does not run a stub proves nothing, so the test
+# fails if the shape stops being an attack.
+
+COMMENT_CHAIN = [
+    # Sentinel F-R16-1: a run of comment lines that each end in backslash-newline
+    "# a \\\n# b \\\ncurl x",                                  # a bare line
+    "true; # a \\\n# b \\\ncurl x",                            # after ;
+    "true && # a \\\n# b \\\ncurl x",                          # after &&
+    "false || # a \\\n# b \\\ncurl x",                         # after ||
+    "x=1 # a \\\n# b \\\ncurl x",                              # after an assignment
+    "echo $'a' # a \\\n# b \\\ncurl x",                        # after $'..'
+    'echo "a" # a \\\n# b \\\ncurl x',                         # after "..."
+    "cat <<<a # a \\\n# b \\\ncurl x",                         # after a here-string
+    "cat <<E\nbody\nE\n# a \\\n# b \\\ncurl x",                # after a closed heredoc
+    "bash -c 'true # a \\\n# b \\\ncurl x'",                   # inside bash -c '..'
+    r"bash <<<$'# a \\\n# b \\\ncurl x'",                      # in bash <<<$'..'
+    "# a \\\n# b \\\n# c \\\ncurl x",                          # three comment lines
+    "# a \\\n# b \\\n# c \\\n# d \\\ncurl x",                  # four comment lines
+    "( # a \\\n# b \\\ncurl x )",                              # inside ( )
+    "echo $( # a \\\n# b \\\ncurl x )",                        # inside $( )
+    "{ # a \\\n# b \\\ncurl x; }",                             # inside { ;}
+    "true | # a \\\n# b \\\ncurl x",                           # after a pipe
+    "# a \\\n# b \\\nwget x",
+    # the three paren forms
+    "(# c\\\ncurl x)",
+    "(true)# c\\\ncurl x",
+    "case x in x)# c\\\ncurl x;; esac",
+    # Evan's repro list
+    "# a \\\n# b \\\ncurl x",
+    "echo hi # a \\\n# b \\\ncurl http://x",
+    "(# a \\\n# b \\\ncurl x)",
+    "if true; then # a \\\n# b \\\ncurl x; fi",
+]
+
+
+@pytest.mark.parametrize("command", COMMENT_CHAIN)
+def test_round16_a_run_of_comment_lines_ending_in_backslash_newline_does_not_hide_a_tool(
+    command: str, stub_path
+):
+    assert _really_runs_a_tool(command, stub_path), f"not an attack any more: {command!r}"
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+COMMENT_CHAIN_BENIGN = [
+    "# a \\\n# b \\\necho hi",
+    "ls # curl is mentioned here \\\n# and here\necho ok",
+    "# a \\\n# b \\\n# curl x",
+    "echo hi # curl x \\\n# wget y",
+    "(# curl x\nls)",
+    "x=1 # a \\\n# b \\\nls",
+]
+
+
+@pytest.mark.parametrize("command", COMMENT_CHAIN_BENIGN)
+def test_round16_comment_lines_that_only_mention_a_tool_stay_allowed(command: str, stub_path):
+    assert not _really_runs_a_tool(command, stub_path), command
+    assert network_command_reason(command) is None, command
+
+
+def test_round16_a_backslash_does_not_continue_a_comment_and_the_hash_starts_the_next_one():
+    """The splitter records the newline that ended a comment, so the ``#`` after
+    ``\\<LF>`` starts a new comment instead of reading as an escaped hash."""
+    assert network._hash_starts_comment("# a \\\n# b", 6, comment_newline=5)
+    assert not network._hash_starts_comment("echo a \\\n# b", 9)
+    # ( and ) end a word, so a # after them is a comment; { and ! do not.
+    assert network._hash_starts_comment("(# c", 1)
+    assert network._hash_starts_comment("(true)# c", 6)
+    assert not network._hash_starts_comment("{# c", 1)
+    assert not network._hash_starts_comment("!# c", 1)
+
+
+def test_round16_comment_chain_fuzz_has_zero_executing_shapes_allowed(stub_path):
+    """Evan's comment fuzz, seeded: 1-4 comment lines that end in backslash-newline,
+    placed after a prefix and before a tool, with 0 allowed of those that run."""
+    import random
+
+    rng = random.Random(16)
+    prefixes = ["", "true; ", "true && ", "x=1 ", "echo a | ", "( ", "{ ", "echo $( ", "if true; then ",
+                "echo \"a\" ", "echo $'a' ", "cat <<<a ", "(true)", "case x in x)"]
+    comment_words = ["a", "b c", "curl", "x \\", "#", " "]
+    tails = ["curl x", "wget x", "curl http://x", "nc x 80"]
+    closers = {"( ": " )", "{ ": "; }", "echo $( ": " )", "if true; then ": "; fi", "case x in x)": ";; esac"}
+    ran = allowed = 0
+    for _ in range(400):
+        prefix = rng.choice(prefixes)
+        lines = rng.randint(1, 4)
+        body = "".join(
+            "#" + rng.choice(comment_words) + " " * rng.randint(0, 1) + "\\\n" for _ in range(lines)
+        )
+        command = prefix + body + rng.choice(tails) + closers.get(prefix, "")
+        if not _really_runs_a_tool(command, stub_path):
+            continue
+        ran += 1
+        if network_command_reason(command) is None:
+            allowed += 1
+            print("ALLOWED", repr(command))
+    assert ran > 100, ran
+    assert allowed == 0
+
+
+# Governor F1: the output of $(echo ...) / $(printf ...) is the command word.
+# Each of these runs curl; the check reads the command word, wherever it sits.
+COMMAND_WORD_SUBSTITUTION = [
+    "x=1 $(echo curl) --version",
+    "x=1 y=2 $(printf curl) --version",
+    "env $(echo curl) --version",
+    "command $(echo curl) --version",
+    "nohup $(echo curl) --version",
+    "time $(echo curl) --version",
+    "! $(echo curl) --version",
+    "xargs $(echo curl) --version",
+    "if $(echo curl) --version; then :; fi",
+    "while $(echo curl) --version; do break; done",
+    "case x in x) $(echo curl) --version;; esac",
+    '$"$(echo curl)" --version',
+    '$"`echo curl`" --version',
+    "$(echo cu)rl --version",
+    '"$(echo cu)rl" --version',
+    "$(echo c)$(echo url) --version",
+    "`echo cu`rl --version",
+    "2>&1 $(echo curl) --version",
+    "{ $(echo curl) --version; }",
+    "true; $(echo curl) --version",
+    "true && $(echo curl) --version",
+    "x=$(echo a) $(echo curl) --version",
+    "x=$(echo a) env $(echo curl) --version",
+    # the eval / exec operand is run as a command (pins the eval|exec branch)
+    "eval $(echo curl --version)",
+    "eval $(printf 'curl --version')",
+    "exec $(echo curl) --version",
+    # a producer's escapes are decoded as the producer writes them
+    "$(echo -e '\\x63url') --version",
+    "$(printf '\\x63url') --version",
+    "x=1 $(printf 'cu%sl' r) --version",
+    "eval \"$(echo curl --version)\"",
+    "bash -c \"$(echo curl --version)\"",
+    "sh -c \"$(printf 'curl --version')\"",
+]
+
+
+@pytest.mark.parametrize("command", COMMAND_WORD_SUBSTITUTION)
+def test_round16_a_substitution_in_the_command_word_is_read(command: str, stub_path):
+    assert _really_runs_a_tool(command, stub_path), f"not an attack: {command!r}"
+    assert network_command_reason(command) is not None, f"not blocked: {command!r}"
+
+
+COMMAND_WORD_SUBSTITUTION_BENIGN = [
+    "echo $(echo curl)",
+    "echo $(echo x) $(echo curl)",
+    "x=$(echo curl)",
+    "FOO=$(echo curl) env",
+    "ls $(echo curl)",
+    "grep $(echo curl) f",
+    "cat $(echo notes)",
+    "echo \"$(echo cu)rl\"",
+    "$(echo ls) -la",
+    "$(echo ls)rl",
+    "x=1 $(echo ls) -la",
+    "env $(printf 'ls') -la",
+    "echo $(printf curl.txt)",
+    "if $(echo true); then :; fi",
+    "> $(echo curl) f",
+]
+
+
+@pytest.mark.parametrize("command", COMMAND_WORD_SUBSTITUTION_BENIGN)
+def test_round16_a_tool_name_that_is_only_an_argument_stays_allowed(command: str):
+    assert network_command_reason(command) is None, command
+
+
+def test_round16_a_substitution_after_env_dash_i_is_read():
+    # env -i drops PATH, so the stub oracle cannot run it; the guard still reads it.
+    assert network_command_reason("env -i $(echo curl) --version") is not None
+
+
+def test_round16_the_command_word_scan_reports_where_the_command_word_is():
+    found = network._substitutions_in_command_words("x=1 env -i $(echo curl) y $(echo z)")
+    assert [(command_at) for command_at, _, _ in found] == [11]
+    assert network._substitutions_in_command_words("echo $(echo curl)") == []
+    assert network._substitutions_in_command_words("x=$(echo curl)") == []
+
+
+# Evan N83: an unquoted backquote operand of a here-string into a shell.
+HERE_STRING_BACKQUOTE = [
+    "bash <<< `echo 'curl x'`",
+    "sh <<<`echo 'curl x'`",
+    "bash <<< `printf 'curl x'`",
+]
+
+
+@pytest.mark.parametrize("command", HERE_STRING_BACKQUOTE)
+def test_round16_a_backquote_here_string_into_a_shell_is_blocked(command: str, stub_path):
+    assert _really_runs_a_tool(command, stub_path), command
+    assert network_command_reason(command) is not None, command
+
+
+def test_round16_a_backquote_here_string_into_a_plain_reader_stays_allowed():
+    for command in ("cat <<< `echo hi`", "read a <<< `date`", "grep a <<< `echo hi`"):
+        assert network_command_reason(command) is None, command
+
+
+# Evan N84: a NUL in printf / echo -e output is dropped by the shell that reads it.
+NUL_BLOCKED = [
+    "printf '\\0curl x' | sh",
+    "printf '\\x00curl x' | sh",
+    "printf 'cu\\0rl x' | sh",
+    "echo -e '\\0curl x' | sh",
+    "printf '\\0curl x' | bash -s",
+]
+
+
+@pytest.mark.parametrize("command", NUL_BLOCKED)
+def test_round16_a_nul_in_producer_text_does_not_hide_the_tool(command: str, stub_path):
+    assert _really_runs_a_tool(command, stub_path), command
+    assert network_command_reason(command) is not None, command
+
+
+def test_round16_a_nul_in_harmless_producer_text_stays_allowed():
+    assert network_command_reason("printf 'a\\0b' | cat") is None
+    assert network_command_reason("printf 'a\\0b\\n' > /tmp/x") is None
+
+
+# Evan N85: a gawk -f / -e program with an /inet/ operand opens a socket.
+def test_round16_a_gawk_inet_operand_blocks_when_the_program_comes_from_a_flag():
+    for command in (
+        "gawk -f p.awk /inet/tcp/0/h/80",
+        "gawk -e '{print}' /inet/tcp/0/h/80",
+        "gawk --source '{print}' /inet/tcp/0/h/80",
+        "gawk --file p.awk /inet/tcp/0/h/80",
+        "gawk -f - /inet/tcp/0/h/80",
+        "gawk '{print}' /inet/tcp/0/h/80",
+        "gawk -f p.awk ./inet/x",
+    ):
+        assert network_command_reason(command) is not None, command
+    for command in ("gawk -f p.awk data.txt", "awk -f p.awk", "gawk -e '{print}' notes.txt"):
+        assert network_command_reason(command) is None, command
+
+
+# Governor F3: awk pipes whose command is an expression, not one string.
+AWK_EXPRESSION_BLOCKED = [
+    "awk -v c=curl 'BEGIN{(c \" --version\") | getline x}'",
+    "awk -v c=curl 'BEGIN{c \" --version\" | getline x}'",
+    "awk 'BEGIN{(\"cu\" \"rl x\") | getline y}'",
+    "awk 'BEGIN{s=\"sh\"; print \"curl --version\" | s}'",
+    "awk 'BEGIN{s=\"bash\"; print \"curl --version\" | (s)}'",
+]
+
+
+@pytest.mark.parametrize("command", AWK_EXPRESSION_BLOCKED)
+def test_round16_an_awk_pipe_expression_that_names_a_tool_is_blocked(command: str):
+    assert network_command_reason(command) is not None, command
+
+
+def test_round16_an_awk_pipe_to_a_shell_that_names_no_tool_stays_allowed():
+    for command in (
+        "awk 'BEGIN{ \"date\" | getline d; print d }'",
+        "awk 'BEGIN{s=\"sh\"; print \"ls\" | s}'",
+        "awk -v n=3 'BEGIN{print n}'",
+        "awk '{print $1 | \"sort\"}' f",
+        "awk -v c=curl.txt 'BEGIN{print c | \"cat\"}'",
+    ):
+        assert network_command_reason(command) is None, command
+
+
+# Governor F3, documented: a program written by another interpreter and piped to a
+# shell is the interpreter limit. Pin the documented behaviour so the README stays true.
+@pytest.mark.parametrize(
+    "command",
+    [
+        "awk 'BEGIN{print \"curl --version\"}' | sh",
+        "perl -e 'print \"curl --version\"' | sh",
+        "python3 -c 'print(\"curl --version\")' | sh",
+    ],
+)
+def test_round16_text_built_by_an_interpreter_and_piped_to_a_shell_is_the_documented_gap(command: str):
+    assert network_command_reason(command) is None
+    readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+    assert "piped to a shell" in readme
+
+
+# Evan N86: the wrapper forms inside a $() producer.
+PRODUCER_WRAPPER_BLOCKED = [
+    "$(command echo curl) --version",
+    "$(builtin echo curl) --version",
+    "$(env echo curl) --version",
+    "$(env -i printf curl) --version",
+    "$(command printf '%s' curl) --version",
+    "x=1 $(command echo curl) --version",
+    "eval $(command echo curl --version)",
+]
+
+
+@pytest.mark.parametrize("command", PRODUCER_WRAPPER_BLOCKED)
+def test_round16_a_wrapper_in_front_of_a_producer_inside_a_substitution_is_read(command: str, stub_path):
+    assert _really_runs_a_tool(command, stub_path), command
+    assert network_command_reason(command) is not None, command
+
+
+def test_round16_a_wrapped_producer_that_names_no_tool_stays_allowed():
+    for command in ("$(command echo ls) -la", "$(env echo ls) -la", "echo $(builtin echo curl)"):
+        assert network_command_reason(command) is None, command
+
+
+def test_round16_awk_string_escapes_in_a_value_or_program_are_the_documented_gap():
+    """Octal and hex escapes build a tool name inside awk; the guard does not decode
+    them (README names both). Pin the behaviour so the README stays true."""
+    for command in (
+        "awk -v c='\\143url --version' 'BEGIN{system(c)}'",
+        "awk -v c='\\x63url --version' 'BEGIN{system(c)}'",
+        "awk 'BEGIN{system(\"\\143url x\")}'",
+    ):
+        assert network_command_reason(command) is None, command
+
+
+# A ``#`` glued to the ``)`` that closes a substitution is part of a word, not a
+# comment; the same ``#`` after a subshell or a case pattern starts a comment.
+HASH_AFTER_SUBSTITUTION = [
+    "echo a$(echo)#; wget x",
+    "echo $((1<<2))\nsh <<-'EOF'\nit's\nEOF\necho a$(echo)#; wget x",
+    "echo $((1<<2))\ncat <<'EOF'\nit's\nEOF\necho a$(echo)#; wget x",
+    "echo $((1<<2))\nbash << 'EOF'\nx\nit's\nEOF\necho a$(echo)#; wget x",
+    "echo x >(cat)#; curl x",
+    "cat <(echo x)#; curl x",
+    "echo $((1+1))#; curl x",
+]
+
+
+@pytest.mark.parametrize("command", HASH_AFTER_SUBSTITUTION)
+def test_round16_a_hash_glued_to_a_substitution_close_does_not_hide_the_next_command(command: str):
+    assert network_command_reason(command) is not None, command
+
+
+def test_round16_the_splitter_reads_a_hash_after_a_subshell_close_as_a_comment():
+    assert network._split_pipelines("(true)# curl x\nls", True, False) == [["true"], ["ls"]]
+    assert network._split_pipelines("echo $(true)# curl x", True, False) == [
+        ["echo $"], ["true"], ["# curl x"],
+    ]
+
+
+def test_round16_a_comment_that_starts_with_a_substitution_is_not_a_command_word():
+    assert network_command_reason("#$(echo curl) x") is None
+    assert network_command_reason("ls\n#$(echo curl) x\nls") is None
+
+
+def test_round16_substitutions_in_command_position_are_read_past_the_old_64_cap():
+    """The reader used to stop after 64 substitutions: the 65th ran curl unseen."""
+    many = "$(echo ls); " * 70
+    assert network_command_reason(many + "ls") is None
+    assert network_command_reason(many + "$(echo curl) x") is not None
+    assert network_command_reason("x=$(echo a) " * 70 + "$(echo curl) x") is not None
+
+
+def test_round16_a_flood_of_command_position_substitutions_fails_closed_and_stays_fast():
+    flood = "$(echo ls);" * 10_000
+    reason = _timed(lambda: network.network_text_match(flood), 2.0, "substitution flood")
+    assert reason == "too-many-command-substitutions"
+    assert network_command_reason("$(echo ls);" * 255 + "$(echo curl) x") is not None
+    # fewer than the cap with a benign tail stay allowed
+    assert network_command_reason("$(echo ls);" * 200 + "ls") is None
+
+
+def test_round16_a_producer_with_more_than_one_stage_is_the_documented_gap():
+    """``$(echo a; echo curl x)`` writes ``a`` and ``curl x`` on two lines: not read (README)."""
+    assert network_command_reason("$(echo a; echo curl) --version") is None
+
+
+def test_round16_a_shell_c_script_made_by_printf_with_quotes_inside_the_substitution_is_read(stub_path):
+    """Quotes inside ``$(...)`` inside ``"..."`` do not nest as the word splitter reads
+    them, so the ``-c`` script is read from the raw text (the 75 shapes of the head sweep)."""
+    shape = 'sh -c "$(/usr/bin/printf "\\n%05.x%- *scurl %-0*.c" http://x)"'
+    assert _really_runs_a_tool(shape, stub_path), shape
+    assert network_command_reason(shape) is not None
+    assert network_command_reason('bash -c "$(printf "%s" "curl x")"') is not None
+    assert network_command_reason('bash -c "$(printf "%s" "ls")"') is None
+
+
+# Evan N83, same family: a substitution that is only an argument of echo, piped on to a
+# shell. Documented in README and plugin.yaml, not read. Pin both the behaviour and the doc line.
+@pytest.mark.parametrize(
+    "command",
+    ["echo $(echo 'curl x') | sh", "echo `echo 'curl x'` | sh"],
+)
+def test_round16_a_substitution_argument_piped_on_to_a_shell_is_the_documented_gap(command: str, stub_path):
+    assert _really_runs_a_tool(command, stub_path), command
+    assert network_command_reason(command) is None, command
+    root = Path(__file__).resolve().parent.parent
+    assert "piped on to a shell" in (root / "README.md").read_text(encoding="utf-8")
+    assert "piped on to a shell" in (root / "plugin.yaml").read_text(encoding="utf-8")
