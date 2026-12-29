@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from .network import bypass_tool_reason, is_network_tool, network_command_reason
+from .network import bypass_tool_reason, is_network_tool, terminal_command_reason
 from .paths import is_within, resolve_under
 from .risk import record_block
 from .state import get_state, pop_pending_block
@@ -52,10 +52,14 @@ def _decide(state, tool_name: str, args: Any, tool_call_id: str = "") -> Optiona
     if bypass:
         return {"action": "block", "message": bypass}
 
+    if tool_name == "terminal" and not isinstance(args, dict):
+        return {
+            "action": "block",
+            "message": "ghost-run: blocked a terminal call without an arguments object",
+        }
     if tool_name == "terminal" and isinstance(args, dict):
-        command = args.get("command")
-        if isinstance(command, str):
-            reason = network_command_reason(command)
+        if "command" in args:
+            reason = terminal_command_reason(args["command"])
             if reason:
                 return {"action": "block", "message": reason}
 
@@ -73,9 +77,7 @@ def _decide(state, tool_name: str, args: Any, tool_call_id: str = "") -> Optiona
                 ):
                     return {
                         "action": "block",
-                        "message": (
-                            f"ghost-run: blocked workdir outside working folder: {wd!r}"
-                        ),
+                        "message": "ghost-run: blocked workdir outside working folder",
                     }
 
     return None

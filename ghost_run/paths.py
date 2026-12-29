@@ -81,22 +81,16 @@ def remap_to_ghost(
         return None, "ghost-run: blocked path containing NUL"
     try:
         resolved = resolve_under(real_root, raw_path)
-    except (OSError, RuntimeError, ValueError) as exc:
-        return None, f"ghost-run: cannot resolve path {raw_path!r}: {exc}"
+    except (OSError, RuntimeError, ValueError):
+        return None, "ghost-run: cannot resolve path"
 
     if not is_within(resolved, real_root):
-        return None, (
-            f"ghost-run: blocked path outside working folder: {raw_path!r} "
-            f"(resolved {resolved}, root {real_root})"
-        )
+        return None, "ghost-run: blocked path outside working folder"
 
     rel = resolved.relative_to(real_root.resolve())
     ghost_path = (ghost_root / rel).resolve()
     if not is_within(ghost_path, ghost_root):
-        return None, (
-            f"ghost-run: blocked path outside ghost copy: {raw_path!r} "
-            f"(resolved {ghost_path}, ghost {ghost_root})"
-        )
+        return None, "ghost-run: blocked path outside ghost copy"
     # Prefer absolute ghost path so Hermes file tools hit the sandbox regardless
     # of the process cwd.
     return str(ghost_path), None

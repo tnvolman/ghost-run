@@ -77,6 +77,50 @@ def test_outside_working_folder_blocked(demo_project: Path, tmp_path: Path):
     assert outside.read_text() == "nope"
 
 
+
+def test_block_messages_do_not_echo_user_paths(demo_project: Path, tmp_path: Path):
+    """Sentinel F4: path-block messages must not repeat the user-supplied path."""
+    turn_on(demo_project)
+    outside = tmp_path / "other" / "secret.txt"
+    outside.parent.mkdir()
+    outside.write_text("nope", encoding="utf-8")
+    state = get_state()
+    remapped, err = remap_to_ghost(str(outside), state.real_root, state.ghost_root)
+    assert remapped is None and err
+    assert str(outside) not in err
+    assert "outside working folder" in err
+    on_tool_request(
+        tool_name="write_file",
+        args={"path": str(outside), "content": "hacked"},
+    )
+    blocked = on_pre_tool_call(
+        tool_name="write_file",
+        args={"path": str(outside), "content": "hacked"},
+    )
+    assert blocked and blocked["action"] == "block"
+    assert str(outside) not in blocked["message"]
+
+
+
+def test_a_workdir_outside_the_folder_is_blocked_without_echoing_the_path(
+    demo_project: Path, tmp_path: Path
+):
+    """N66: hooks.py workdir block does not echo the path."""
+    from ghost_run.hooks import on_pre_tool_call
+    from ghost_run.commands import turn_on
+
+    turn_on(demo_project)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    blocked = on_pre_tool_call(
+        tool_name="terminal",
+        args={"command": "echo ok", "workdir": str(outside)},
+    )
+    assert blocked and blocked["action"] == "block"
+    assert "blocked workdir outside working folder" in blocked["message"]
+    assert str(outside) not in blocked["message"]
+
+
 def test_remap_rejects_embedded_nul(demo_project: Path):
     turn_on(demo_project)
     state = get_state()
@@ -104,3 +148,12 @@ def test_slash_status(demo_project: Path, monkeypatch):
     out = slash_ghost("on")
     assert "ON" in out
     assert "ON" in slash_ghost("status")
+
+
+def test_browser_navigate_and_webfetch_are_blocked(demo_project: Path):
+    turn_on(demo_project)
+    for name in ("browser_navigate", "WebFetch"):
+        on_tool_request(tool_name=name, args={"url": "https://example.com"})
+        blocked = on_pre_tool_call(tool_name=name, args={"url": "https://example.com"})
+        assert blocked and blocked["action"] == "block", name
+        assert name in blocked["message"] or "network" in blocked["message"].lower()

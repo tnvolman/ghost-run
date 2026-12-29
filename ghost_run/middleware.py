@@ -1,4 +1,4 @@
-"""tool_request middleware: remap file/terminal paths into the ghost sandbox."""
+"""tool_request middleware: remap file/terminal paths into the ghost copy."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import copy
 import re
 from typing import Any, Dict, Optional, Set
 
-from .network import bypass_tool_reason, is_network_tool, network_command_reason
+from .network import bypass_tool_reason, is_network_tool, terminal_command_reason
 from .paths import remap_to_ghost
 from .state import get_state, set_pending_block
 
@@ -48,8 +48,17 @@ def _tool_call_id(kwargs: Dict[str, Any]) -> str:
 
 
 def _queue_block(message: str, tool_call_id: str) -> None:
-    """Record a block for this call only. The matching pre_tool_call pops it."""
+    """Record a block for this call only. The matching pre_tool_call pops it.
+
+    A short call id is appended so concurrent blocks stay distinguishable
+    without repeating a user path.
+    """
+    if tool_call_id and _CALL_ID_MARK.fullmatch(tool_call_id):
+        message = f"{message} [call {tool_call_id}]"
     set_pending_block(message, tool_call_id)
+
+
+_CALL_ID_MARK = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 
 def _remap_header_path(raw: str, real_root, ghost_root) -> tuple[Optional[str], Optional[str]]:
@@ -183,17 +192,18 @@ def on_tool_request(
 
     elif tool_name == "terminal":
         command = new_args.get("command")
-        if isinstance(command, str):
-            net = network_command_reason(command)
+        if "command" in new_args:
+            net = terminal_command_reason(command)
             if net:
                 _queue_block(net, call_id)
                 return None
+        if isinstance(command, str):
             rewritten = _remap_command_paths(command, state.real_root, state.ghost_root)
             if rewritten != command:
                 new_args["command"] = rewritten
                 changed = True
 
-        # Force workdir into the ghost sandbox.
+        # Force workdir into the ghost copy.
         workdir = new_args.get("workdir")
         if workdir:
             remapped, err = remap_to_ghost(str(workdir), state.real_root, state.ghost_root)
